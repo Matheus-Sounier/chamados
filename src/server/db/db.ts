@@ -1,5 +1,6 @@
 import { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
+import { mkdirSync } from "node:fs";
 
 export interface Queryable {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
@@ -14,6 +15,7 @@ export interface Db extends Queryable {
 
 /** Embedded PostgreSQL for development and tests. In-memory when `dir` is omitted. */
 export async function openPglite(dir?: string): Promise<Db> {
+  if (dir) mkdirSync(dir, { recursive: true });
   const lite = dir ? new PGlite(dir) : new PGlite();
   await lite.waitReady;
   return {
