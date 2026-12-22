@@ -8,15 +8,15 @@ import { migrate } from "../db/migrate.js";
 import { createAdmin } from "../admin/admins.js";
 import * as tickets from "../tickets/service.js";
 
-if (process.env.DATABASE_URL && process.env.ALLOW_SEED !== "true") {
-  console.error("Refusing to seed with DATABASE_URL set. Use ALLOW_SEED=true only for a disposable database.");
+if (process.env.ALLOW_SEED !== "true") {
+  console.error("Refusing to seed: set ALLOW_SEED=true, and only for a local database you can throw away.");
   process.exit(1);
 }
 
 const db = await openDbFromEnv();
 await migrate(db);
 
-const existing = await db.query<{ n: number }>("select count(*)::int as n from tickets");
+const existing = await db.query<{ n: number }>("select count(*) as n from tickets");
 if ((existing.rows[0]?.n ?? 0) > 0) {
   console.log("Tickets already exist; nothing was changed.");
   await db.close();

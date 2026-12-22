@@ -1,8 +1,10 @@
-# Same stack locally and on the server:
-#   docker compose up -d --build                    panel + database
-#   docker compose --profile gmail up -d --build    panel + database + Gmail bot
+# Same files on your machine and on the server:
+#   docker compose --profile localdb up -d --build   app + local SQL Server (development)
+#   docker compose up -d --build                     app only, DATABASE_URL points at the company SQL Server
+#   add --profile gmail to either to also run the Gmail bot
 x-app-env: &app-env
-  DATABASE_URL: postgres://chamado:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/chamado
+  DATABASE_URL: ${COMPOSE_DATABASE_URL:?set COMPOSE_DATABASE_URL in .env}
+  DB_CONNECT_TIMEOUT_MS: "180000"
   BOT_GMAIL_USER: ${BOT_GMAIL_USER:-}
   BOT_GMAIL_APP_PASSWORD: ${BOT_GMAIL_APP_PASSWORD:-}
   BOT_ALLOWED_DOMAINS: ${BOT_ALLOWED_DOMAINS:-}
@@ -18,9 +20,6 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-false}
     ports:
       - "${APP_BIND:-0.0.0.0}:${APP_PORT:-3000}:3000"
-    depends_on:
-      db:
-        condition: service_healthy
 
   bot:
     build: .
@@ -30,24 +29,43 @@ services:
     environment: *app-env
     healthcheck:
       disable: true
-    depends_on:
-      app:
-        condition: service_healthy
 
+  # Local SQL Server (Developer edition: free for development and tests, not for production).
   db:
-    image: postgres:17-alpine
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    profiles: [localdb]
     restart: unless-stopped
     environment:
-      POSTGRES_DB: chamado
-      POSTGRES_USER: chamado
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env}
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+    ports:
+      # Only this machine can reach the database.
+      - "127.0.0.1:1433:1433"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - mssqldata:/var/opt/mssql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U chamado -d chamado"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  # Creates the chamado database and the chamado_app login, then exits.
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    profiles: [localdb]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SQLCMDPASSWORD: ${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in .env}
+      APP_DB_PASSWORD: ${DB_APP_PASSWORD:?set DB_APP_PASSWORD in .env}
+    volumes:
+      - ./scripts/db-init.sql:/db-init.sql:ro
+    entrypoint: ["/opt/mssql-tools18/bin/sqlcmd", "-C", "-S", "db", "-U", "sa", "-b", "-i", "/db-init.sql"]
 
 volumes:
-  pgdata:
+  mssqldata:

@@ -31,16 +31,18 @@ export interface OutboxRow {
 }
 
 /**
- * Claims due messages for a transport. `for update skip locked` lets several workers run
- * without sending the same message twice.
+ * Claims due messages for a transport by pushing their next attempt 5 minutes ahead.
+ * `updlock, readpast` skips rows another worker is claiming, so no message is sent twice.
  */
 export async function claimDue(db: Queryable, transport: BotTransport, limit = 20): Promise<OutboxRow[]> {
   const { rows } = await db.query<OutboxRow>(
-    `update outbox set next_attempt_at = now() + interval '5 minutes'
-     where id in (
-       select id from outbox where transport = $1 and status = 'pending' and next_attempt_at <= now()
-       order by id limit $2 for update skip locked)
-     returning id, thread, to_address as "toAddress", subject, body, in_reply_to as "inReplyTo", attempts`,
+    `with due as (
+       select top ($2) * from outbox with (updlock, readpast, rowlock)
+       where transport = $1 and status = 'pending' and next_attempt_at <= sysutcdatetime()
+       order by id)
+     update due set next_attempt_at = dateadd(minute, 5, sysutcdatetime())
+     output inserted.id, inserted.thread, inserted.to_address as "toAddress", inserted.subject, inserted.body,
+       inserted.in_reply_to as "inReplyTo", inserted.attempts`,
     [transport, limit],
   );
   return rows;
@@ -49,7 +51,7 @@ export async function claimDue(db: Queryable, transport: BotTransport, limit = 2
 const MAX_ATTEMPTS = 6;
 
 export async function markSent(db: Queryable, id: number): Promise<void> {
-  await db.query("update outbox set status = 'sent', sent_at = now(), attempts = attempts + 1 where id = $1", [id]);
+  await db.query("update outbox set status = 'sent', sent_at = sysutcdatetime(), attempts = attempts + 1 where id = $1", [id]);
 }
 
 /** Records a failed delivery and schedules a retry with exponential backoff, giving up after a few attempts. */
@@ -57,9 +59,9 @@ export async function markFailed(db: Queryable, row: OutboxRow, error: string): 
   const attempts = row.attempts + 1;
   const delayMinutes = Math.min(2 ** attempts, 60);
   await db.query(
-    `update outbox set attempts = $2::int, last_error = $3,
-       status = case when $2::int >= $4::int then 'failed' else 'pending' end,
-       next_attempt_at = now() + make_interval(mins => $5::int)
+    `update outbox set attempts = $2, last_error = $3,
+       status = case when $2 >= $4 then 'failed' else 'pending' end,
+       next_attempt_at = dateadd(minute, $5, sysutcdatetime())
      where id = $1`,
     [row.id, attempts, error.slice(0, 500), MAX_ATTEMPTS, delayMinutes],
   );

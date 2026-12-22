@@ -32,34 +32,42 @@ export const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 
-const ref = (prefix: string) =>
-  `case when ${prefix}.id is null then null else json_build_object('id', ${prefix}.id, 'name', ${prefix}.name) end`;
+/** Selects an admin reference as two flat columns, reassembled by `refOf`. */
+const ref = (alias: string, as: string) => `${alias}.id as "${as}Id", ${alias}.name as "${as}Name"`;
+const refOf = (row: Record<string, unknown>, as: string): AdminRef | null =>
+  row[`${as}Id`] == null ? null : { id: row[`${as}Id`] as number, name: row[`${as}Name`] as string };
+const REFS = ["createdBy", "acceptedBy", "assignedTo", "rejectedBy", "concludedBy", "priorityClearedBy"] as const;
 
 const TICKET_SELECT = `
   select t.id, t.requester_name as "requesterName", t.requester_contact as "requesterContact",
     t.sector, t.unit, t.subject, t.description, t.category, t.channel, t.status,
     t.received_at as "receivedAt", t.created_at as "createdAt",
-    ${ref("cb")} as "createdBy",
-    ${ref("ab")} as "acceptedBy", t.accepted_at as "acceptedAt",
-    ${ref("at")} as "assignedTo",
-    ${ref("rb")} as "rejectedBy", t.rejected_at as "rejectedAt", t.rejection_reason as "rejectionReason",
-    ${ref("co")} as "concludedBy", t.concluded_at as "concludedAt", t.solution,
-    t.priority_cleared_at as "priorityClearedAt", ${ref("pc")} as "priorityClearedBy",
+    ${ref("cb", "createdBy")},
+    ${ref("ab", "acceptedBy")}, t.accepted_at as "acceptedAt",
+    ${ref("asg", "assignedTo")},
+    ${ref("rb", "rejectedBy")}, t.rejected_at as "rejectedAt", t.rejection_reason as "rejectionReason",
+    ${ref("co", "concludedBy")}, t.concluded_at as "concludedAt", t.solution,
+    t.priority_cleared_at as "priorityClearedAt", ${ref("pc", "priorityClearedBy")},
     t.priority_cleared_reason as "priorityClearedReason", t.cancelled_at as "cancelledAt",
     t.bot_transport as "botTransport", t.bot_thread as "botThread"
   from tickets t
   left join admins cb on cb.id = t.created_by
   left join admins ab on ab.id = t.accepted_by
-  left join admins at on at.id = t.assigned_to
+  left join admins asg on asg.id = t.assigned_to
   left join admins rb on rb.id = t.rejected_by
   left join admins co on co.id = t.concluded_by
   left join admins pc on pc.id = t.priority_cleared_by`;
 
 function normalize(row: Record<string, unknown>): Ticket {
   const iso = (v: unknown) => (v == null ? null : new Date(v as string).toISOString());
-  const t = row as unknown as Ticket;
+  const t = { ...row } as Record<string, unknown>;
+  for (const key of REFS) {
+    t[key] = refOf(row, key);
+    delete t[`${key}Id`];
+    delete t[`${key}Name`];
+  }
   return {
-    ...t,
+    ...(t as unknown as Ticket),
     receivedAt: iso(row.receivedAt)!,
     createdAt: iso(row.createdAt)!,
     acceptedAt: iso(row.acceptedAt),
@@ -80,7 +88,7 @@ export async function addEvent(
   type: TicketEventType,
   data: Record<string, unknown> = {},
 ) {
-  await db.query("insert into ticket_events (ticket_id, admin_id, type, data) values ($1, $2, $3, $4::jsonb)", [
+  await db.query("insert into ticket_events (ticket_id, admin_id, type, data) values ($1, $2, $3, $4)", [
     ticketId,
     actorId(actor),
     type,
@@ -106,9 +114,11 @@ export async function listTickets(db: Queryable, query: z.input<typeof listQuery
   }
   if (q.q) {
     const asNumber = /^#?(\d+)$/.exec(q.q);
-    params.push(`%${q.q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    // Case- and accent-insensitive, with LIKE wildcards in the search text escaped.
+    params.push(`%${q.q.replace(/[\\%_[]/g, (c) => `\\${c}`)}%`);
     const p = `$${params.length}`;
-    const conds = [`t.subject ilike ${p}`, `t.requester_name ilike ${p}`, `t.sector ilike ${p}`, `t.unit ilike ${p}`];
+    const like = (col: string) => `${col} collate Latin1_General_CI_AI like ${p} escape '\\'`;
+    const conds = ["t.subject", "t.requester_name", "t.sector", "t.unit"].map(like);
     if (asNumber) {
       params.push(Number(asNumber[1]));
       conds.push(`t.id = $${params.length}`);
@@ -117,7 +127,7 @@ export async function listTickets(db: Queryable, query: z.input<typeof listQuery
   }
   params.push(q.limit);
   const sql = `${TICKET_SELECT} ${where.length ? `where ${where.join(" and ")}` : ""}
-    order by t.received_at desc, t.id desc limit $${params.length}`;
+    order by t.received_at desc, t.id desc offset 0 rows fetch next $${params.length} rows only`;
   const { rows } = await db.query(sql, params);
   return rows.map(normalize);
 }
@@ -145,7 +155,8 @@ export async function insertTicket(
   const { rows } = await tx.query<{ id: number }>(
     `insert into tickets (requester_name, requester_contact, sector, unit, subject, description, category,
        channel, received_at, created_by, bot_transport, bot_thread)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
+     output inserted.id
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [
       data.requesterName,
       data.requesterContact || null,
@@ -189,7 +200,7 @@ async function transition(
 ): Promise<Ticket> {
   await db.transaction(async (tx) => {
     const { rows } = await tx.query(
-      `update tickets set ${set}, updated_at = now() where id = $1 and status = $${params.length + 2} returning id`,
+      `update tickets set ${set}, updated_at = sysutcdatetime() output inserted.id where id = $1 and status = $${params.length + 2}`,
       [id, ...params, from],
     );
     if (!rows.length) {
@@ -211,7 +222,7 @@ export function acceptTicket(db: Db, id: number, actor: Actor & { kind: "admin" 
     db,
     id,
     "pending",
-    "status = 'in_progress', accepted_by = $2, accepted_at = now(), assigned_to = $2",
+    "status = 'in_progress', accepted_by = $2, accepted_at = sysutcdatetime(), assigned_to = $2",
     [actor.id],
     actor,
     "accepted",
@@ -227,7 +238,7 @@ export function rejectTicket(db: Db, id: number, reason: string, actor: Actor & 
     db,
     id,
     "pending",
-    "status = 'rejected', rejected_by = $2, rejected_at = now(), rejection_reason = $3",
+    "status = 'rejected', rejected_by = $2, rejected_at = sysutcdatetime(), rejection_reason = $3",
     [actor.id, r],
     actor,
     "rejected",
@@ -243,7 +254,7 @@ export function concludeTicket(db: Db, id: number, solution: string, actor: Acto
     db,
     id,
     "in_progress",
-    "status = 'concluded', concluded_by = $2, concluded_at = now(), solution = $3",
+    "status = 'concluded', concluded_by = $2, concluded_at = sysutcdatetime(), solution = $3",
     [actor.id, s],
     actor,
     "concluded",
@@ -258,7 +269,8 @@ export function concludeTicket(db: Db, id: number, solution: string, actor: Acto
  */
 export async function cancelByRequester(tx: Queryable, id: number): Promise<TicketStatus | null> {
   const { rows } = await tx.query<{ id: number }>(
-    "update tickets set status = 'cancelled', cancelled_at = now(), updated_at = now() where id = $1 and status = 'pending' returning id",
+    `update tickets set status = 'cancelled', cancelled_at = sysutcdatetime(), updated_at = sysutcdatetime()
+     output inserted.id where id = $1 and status = 'pending'`,
     [id],
   );
   if (rows.length) {
@@ -271,7 +283,7 @@ export async function cancelByRequester(tx: Queryable, id: number): Promise<Tick
 
 /** Reassigns an in-progress ticket to another active admin. */
 export async function assignTicket(db: Db, id: number, adminId: number, actor: Actor & { kind: "admin" }) {
-  const target = await db.query<AdminRef>("select id, name from admins where id = $1 and active", [adminId]);
+  const target = await db.query<AdminRef>("select id, name from admins where id = $1 and active = 1", [adminId]);
   if (!target.rows[0]) throw new HttpError(400, "Escolha um admin ativo.");
   return transition(db, id, "in_progress", "assigned_to = $2", [adminId], actor, "assigned", {
     to: target.rows[0],
@@ -283,9 +295,10 @@ export async function clearPriority(db: Db, id: number, reason: string, actor: A
   const r = reasonSchema.parse(reason);
   await db.transaction(async (tx) => {
     const { rows } = await tx.query(
-      `update tickets set priority_cleared_at = now(), priority_cleared_by = $2, priority_cleared_reason = $3,
-         updated_at = now()
-       where id = $1 and status in ('pending', 'in_progress') and priority_cleared_at is null returning id`,
+      `update tickets set priority_cleared_at = sysutcdatetime(), priority_cleared_by = $2, priority_cleared_reason = $3,
+         updated_at = sysutcdatetime()
+       output inserted.id
+       where id = $1 and status in ('pending', 'in_progress') and priority_cleared_at is null`,
       [id, actor.id, r],
     );
     if (!rows.length) throw new HttpError(409, "A marca de prioridade não pode ser removida deste chamado.");
@@ -303,27 +316,33 @@ export async function addComment(db: Db, id: number, body: string, actor: Actor)
 
 /** Returns the ticket's audit trail in chronological order. */
 export async function listEvents(db: Queryable, id: number): Promise<TicketEvent[]> {
-  const { rows } = await db.query<TicketEvent>(
-    `select e.id, e.type, ${ref("a")} as admin, e.data, e.created_at as "createdAt"
+  const { rows } = await db.query<Record<string, unknown> & { id: number; type: TicketEventType; data: string; createdAt: Date }>(
+    `select e.id, e.type, ${ref("a", "admin")}, e.data, e.created_at as "createdAt"
      from ticket_events e left join admins a on a.id = e.admin_id
      where e.ticket_id = $1 order by e.created_at, e.id`,
     [id],
   );
-  return rows.map((r) => ({ ...r, createdAt: new Date(r.createdAt).toISOString() }));
+  return rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    admin: refOf(r, "admin"),
+    data: JSON.parse(r.data) as Record<string, unknown>,
+    createdAt: new Date(r.createdAt).toISOString(),
+  }));
 }
 
 /** Ticket counts per status and per admin. The priority count is derived by the caller. */
 export async function getStats(db: Queryable): Promise<Omit<Stats, "priority">> {
   const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0])) as Record<TicketStatus, number>;
   const counts = await db.query<{ status: TicketStatus; n: number }>(
-    "select status, count(*)::int as n from tickets group by status",
+    "select status, count(*) as n from tickets group by status",
   );
   for (const row of counts.rows) byStatus[row.status] = row.n;
   const { rows } = await db.query<{ id: number; name: string; accepted: number; concluded: number; inProgress: number }>(
     `select a.id, a.name,
-       (select count(*)::int from tickets where accepted_by = a.id) as accepted,
-       (select count(*)::int from tickets where concluded_by = a.id) as concluded,
-       (select count(*)::int from tickets where assigned_to = a.id and status = 'in_progress') as "inProgress"
+       (select count(*) from tickets where accepted_by = a.id) as accepted,
+       (select count(*) from tickets where concluded_by = a.id) as concluded,
+       (select count(*) from tickets where assigned_to = a.id and status = 'in_progress') as "inProgress"
      from admins a order by accepted desc, a.name`,
   );
   return {

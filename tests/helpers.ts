@@ -1,20 +1,37 @@
-import { openPglite, openPostgres, type Db } from "../src/server/db/db.js";
+import { randomBytes } from "node:crypto";
+import { openSqlServer, type Db } from "../src/server/db/db.js";
 import { migrate } from "../src/server/db/migrate.js";
 import { buildApp } from "../src/server/app.js";
 import { createAdmin } from "../src/server/admin/admins.js";
 
-/** Fresh migrated database: server PostgreSQL when TEST_DATABASE_URL is set (CI), otherwise in-memory PGlite. */
+let server: Promise<Db> | null = null;
+
+/**
+ * Creates a throwaway migrated database for one test and drops it on close. TEST_DATABASE_URL
+ * must point at a SQL Server login allowed to create databases (e.g. the local container's sa).
+ */
 export async function freshDb(): Promise<Db> {
   const url = process.env.TEST_DATABASE_URL;
-  if (url) {
-    const db = await openPostgres(url);
-    await db.exec("drop schema public cascade; create schema public;");
-    await migrate(db);
-    return db;
+  if (!url) {
+    throw new Error(
+      "TEST_DATABASE_URL is not set. Start SQL Server (docker compose --profile localdb up -d db) and see .env.example.",
+    );
   }
-  const db = await openPglite();
+  server ??= openSqlServer(url, "master");
+  const admin = await server;
+  const name = `chamado_test_${Date.now()}_${randomBytes(4).toString("hex")}`;
+  await admin.exec(`create database [${name}]`);
+  const db = await openSqlServer(url, name);
   await migrate(db);
-  return db;
+  return {
+    ...db,
+    close: async () => {
+      await db.close();
+      await admin
+        .exec(`alter database [${name}] set single_user with rollback immediate; drop database [${name}]`)
+        .catch(() => {});
+    },
+  };
 }
 
 export const PASSWORD = "senha-de-teste-123";

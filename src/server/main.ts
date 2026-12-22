@@ -6,7 +6,7 @@ import { buildApp } from "./app.js";
 import { gmailConfigFromEnv, runGmailBot } from "./bot/gmail.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const db = await openDbFromEnv();
+const db = await openDbFromEnv((msg) => console.warn(msg));
 const applied = await migrate(db);
 const app = await buildApp({
   db,
@@ -17,13 +17,13 @@ const app = await buildApp({
 });
 if (applied.length) app.log.info({ applied }, "migrations applied");
 
-const { rows } = await db.query<{ n: number }>("select count(*)::int as n from admins");
+const { rows } = await db.query<{ n: number }>("select count(*) as n from admins");
 if (rows[0]?.n === 0) {
   app.log.warn("No admin accounts yet. Create the first one with: npm run admin:create");
 }
 
-// PGlite allows a single process, so in development the Gmail bot runs inside the app.
-// In Docker it runs as its own service (bot/worker.ts) with BOT_EMBEDDED unset.
+// For local runs without Docker the Gmail bot can live inside the app (BOT_EMBEDDED=true).
+// In Docker it runs as its own service (bot/worker.ts).
 const botAbort = new AbortController();
 const gmail = gmailConfigFromEnv();
 if (gmail && process.env.BOT_EMBEDDED === "true") {

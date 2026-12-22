@@ -29,8 +29,9 @@ export async function createAdmin(
   const exists = await db.query("select 1 from admins where username = $1", [username]);
   if (exists.rows.length) throw new HttpError(409, `O usuário "${username}" já existe.`);
   const { rows } = await db.query<AdminRow>(
-    `insert into admins (name, username, password_hash) values ($1, $2, $3)
-     returning id, name, username, active, created_at as "createdAt"`,
+    `insert into admins (name, username, password_hash)
+     output inserted.id, inserted.name, inserted.username, inserted.active, inserted.created_at as "createdAt"
+     values ($1, $2, $3)`,
     [input.name.trim(), username, await hashPassword(input.password)],
   );
   return rows[0]!;
@@ -43,10 +44,10 @@ export async function createAdmin(
 export async function setAdminActive(db: Queryable, id: number, active: boolean, actorId: number): Promise<void> {
   if (id === actorId && !active) throw new HttpError(400, "Você não pode desativar a própria conta.");
   if (!active) {
-    const { rows } = await db.query<{ n: number }>("select count(*)::int as n from admins where active and id <> $1", [id]);
+    const { rows } = await db.query<{ n: number }>("select count(*) as n from admins where active = 1 and id <> $1", [id]);
     if ((rows[0]?.n ?? 0) === 0) throw new HttpError(400, "É preciso manter pelo menos um admin ativo.");
   }
-  const result = await db.query("update admins set active = $2 where id = $1 returning id", [id, active]);
+  const result = await db.query("update admins set active = $2 output inserted.id where id = $1", [id, active]);
   if (!result.rows.length) throw new HttpError(404, "Admin não encontrado.");
   if (!active) await db.query("delete from sessions where admin_id = $1", [id]);
 }

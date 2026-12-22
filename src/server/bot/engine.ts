@@ -52,8 +52,8 @@ const ticketIdFromSubject = (subject: string | null) => {
 /** Finds the ticket a message refers to: same thread, or a "[Chamado #N]" subject, always from its requester. */
 async function findTicket(tx: Queryable, m: InboundMessage): Promise<{ id: number; status: string } | null> {
   const byThread = await tx.query<{ id: number; status: string }>(
-    `select id, status from tickets where bot_transport = $1 and bot_thread = $2 and lower(requester_contact) = $3
-     order by id desc limit 1`,
+    `select top 1 id, status from tickets where bot_transport = $1 and bot_thread = $2 and lower(requester_contact) = $3
+     order by id desc`,
     [m.transport, m.thread, m.fromAddress],
   );
   if (byThread.rows[0]) return byThread.rows[0];
@@ -72,13 +72,23 @@ async function findTicket(tx: Queryable, m: InboundMessage): Promise<{ id: numbe
  * Every reply is queued in the outbox; nothing is sent from here.
  */
 export async function handleInbound(db: Db, input: InboundMessage, opts: EngineOptions): Promise<InboundOutcome> {
-  const m = { ...input, fromAddress: input.fromAddress.trim().toLowerCase() };
+  const m = {
+    ...input,
+    fromAddress: input.fromAddress.trim().toLowerCase().slice(0, 320),
+    externalId: input.externalId?.slice(0, 800) ?? null,
+    thread: input.thread.slice(0, 800),
+    fromName: input.fromName?.slice(0, 200) ?? null,
+    subject: input.subject?.slice(0, 400) ?? null,
+  };
   const settings = await getSettings(db);
 
   return db.transaction(async (tx) => {
     const logged = await tx.query<{ id: number }>(
       `insert into bot_messages (transport, direction, external_id, thread, address, name, subject, body, received_at)
-       values ($1, 'in', $2, $3, $4, $5, $6, $7, $8) on conflict do nothing returning id`,
+       output inserted.id
+       select $1, 'in', $2, $3, $4, $5, $6, $7, $8
+       where $2 is null or not exists (
+         select 1 from bot_messages with (updlock, holdlock) where transport = $1 and external_id = $2)`,
       [m.transport, m.externalId, m.thread, m.fromAddress, m.fromName, m.subject, m.text.slice(0, 20_000), m.receivedAt],
     );
     const logId = logged.rows[0]?.id;
@@ -95,8 +105,8 @@ export async function handleInbound(db: Db, input: InboundMessage, opts: EngineO
     if (opts.allowedDomains.length && !opts.allowedDomains.includes(domain)) return done("ignored_sender");
 
     const recent = await tx.query<{ n: number }>(
-      `select count(*)::int as n from bot_messages
-       where transport = $1 and address = $2 and direction = 'in' and created_at > now() - interval '1 hour'`,
+      `select count(*) as n from bot_messages
+       where transport = $1 and address = $2 and direction = 'in' and created_at > dateadd(hour, -1, sysutcdatetime())`,
       [m.transport, m.fromAddress],
     );
     const limit = opts.maxPerHour ?? 15;

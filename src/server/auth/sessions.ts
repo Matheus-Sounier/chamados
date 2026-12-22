@@ -25,7 +25,7 @@ export async function createSession(db: Queryable, adminId: number): Promise<str
     adminId,
     new Date(Date.now() + SESSION_TTL_MS),
   ]);
-  await db.query("delete from sessions where expires_at < now() or last_seen_at < $1", [
+  await db.query("delete from sessions where expires_at < sysutcdatetime() or last_seen_at < $1", [
     new Date(Date.now() - SESSION_IDLE_MS),
   ]);
   return token;
@@ -40,13 +40,13 @@ export async function findSession(db: Queryable, token: string): Promise<Session
   const { rows } = await db.query<SessionAdmin & { lastSeenAt: Date | string }>(
     `select a.id, a.name, a.username, s.last_seen_at as "lastSeenAt"
      from sessions s join admins a on a.id = s.admin_id
-     where s.token_hash = $1 and s.expires_at > now() and s.last_seen_at > $2 and a.active`,
+     where s.token_hash = $1 and s.expires_at > sysutcdatetime() and s.last_seen_at > $2 and a.active = 1`,
     [hashToken(token), new Date(now - SESSION_IDLE_MS)],
   );
   const row = rows[0];
   if (!row) return null;
   if (now - new Date(row.lastSeenAt).getTime() > TOUCH_INTERVAL_MS) {
-    await db.query("update sessions set last_seen_at = now() where token_hash = $1", [hashToken(token)]);
+    await db.query("update sessions set last_seen_at = sysutcdatetime() where token_hash = $1", [hashToken(token)]);
   }
   return { id: row.id, name: row.name, username: row.username };
 }

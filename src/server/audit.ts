@@ -15,7 +15,7 @@ export async function recordAudit(
   db: Queryable,
   entry: { action: AuditAction; adminId?: number | null; ip?: string; data?: Record<string, unknown> },
 ): Promise<void> {
-  await db.query("insert into audit_log (admin_id, action, ip, data) values ($1, $2, $3, $4::jsonb)", [
+  await db.query("insert into audit_log (admin_id, action, ip, data) values ($1, $2, $3, $4)", [
     entry.adminId ?? null,
     entry.action,
     entry.ip ?? null,

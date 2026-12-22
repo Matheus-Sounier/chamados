@@ -3,31 +3,38 @@
 Internal IT ticketing system. Requests arrive by Gmail or Google Chat; the IT team triages them in a
 web panel available only on the company network.
 
-- **Phase 1 (current):** an IT admin transcribes each incoming message into a ticket, then accepts or
-  rejects it, works it and concludes it. The panel suggests the reply to send back through the
-  original channel.
-- **Phase 2 (pending approval):** a bot ingests Gmail and Google Chat messages, asks for missing data,
-  confirms with the requester and creates the ticket through the same service function the form uses.
+- **Manual intake (always available):** an IT admin types a ticket from any message, or opens one
+  from "Mensagens recebidas", the list of emails the bot could not turn into a ticket.
+- **Gmail bot:** reads the IT mailbox over IMAP. A message in the `Setor:/Unidade:/Problema:` format
+  becomes a ticket at once and the requester gets a summary; anything else gets the template back.
+  Replying "interrompa" cancels a ticket nobody has accepted yet. Status changes are emailed back in
+  the same thread. Google Chat comes later (needs Pub/Sub, i.e. a Google Cloud billing account).
 
-Ticket states: `pending` → `in_progress` → `concluded`, or `pending` → `rejected`. A ticket gets a
+Ticket states: `pending` → `in_progress` → `concluded`, or `pending` → `rejected`, or
+`pending` → `cancelled` (by the requester). A ticket gets a
 **priority flag** when nobody accepts it within N business minutes (default 10) counted from the
 moment the message arrived; admins can clear the flag with a reason.
 
 ## Stack
 
-TypeScript everywhere: Fastify API, React panel (Vite, GSAP), PostgreSQL. Local development uses
-PGlite (embedded PostgreSQL), so no database install is needed.
+TypeScript everywhere: Fastify API, React panel (Vite, GSAP), Microsoft SQL Server 2016 or later
+(the company standard). Locally, SQL Server runs in Docker on Linux (Docker Engine, e.g. inside WSL2).
 
 ## Development
 
-Requires Node.js 22+ (24 LTS recommended).
+Requires Node.js 22+ (24 LTS recommended) and Docker Engine for the local SQL Server.
 
 ```bash
 npm install
-cp .env.example .env
+cp .env.example .env                              # then replace the example passwords
+docker compose --profile localdb up -d db db-init # SQL Server on 127.0.0.1:1433 + database and login
 npm run seed          # demo admin "demo" (password printed once) + sample tickets
 npm run dev           # API on :3000, panel on http://localhost:5173
 ```
+
+`db-init` creates the `chamado` database and the `chamado_app` login (`scripts/db-init.sql`). The
+app applies its migrations itself on startup. Without Gmail settings the bot stays off; the
+"Simular bot" page drives the same engine without a mailbox.
 
 Create a real admin account:
 
@@ -38,26 +45,31 @@ npm run admin:create -- --name "Full Name" --username login
 ## Tests
 
 ```bash
-npm test                    # everything (PGlite in memory)
-npm run test:unit
-npm run test:integration
+npm test                    # everything
+npm run test:unit           # no database needed
+npm run test:integration    # needs the local SQL Server
 npx vitest run tests/unit/business-hours.test.ts -t "skips weekends"   # single test
-TEST_DATABASE_URL=postgres://user:pass@localhost:5432/test npm run test:integration   # real PostgreSQL (schema is dropped!)
 ```
 
-CI (GitHub Actions) runs typecheck, unit tests, integration tests on PGlite and on PostgreSQL 17,
+Integration tests create and drop one database per test through `TEST_DATABASE_URL` (a login that
+can create databases, e.g. the local container's `sa`). Never point it at the company server.
+
+CI (GitHub Actions) runs typecheck, unit tests, integration tests against SQL Server 2022,
 `npm audit`, the production build and the Docker image build on every push and pull request.
 
 ## Deployment (Docker)
 
+The database is the company SQL Server. The DBA creates an empty `chamado` database and a SQL login
+that owns only that database (`db_owner` there, nothing else), as `scripts/db-init.sql` does locally.
+
 ```bash
-cp .env.example .env        # set POSTGRES_PASSWORD
-docker compose up -d --build
+cp .env.example .env        # COMPOSE_DATABASE_URL = company SQL Server; remove the local-only lines
+docker compose up -d --build                  # add --profile gmail for the bot
 docker compose exec app node dist/server/server/cli/create-admin.js --name "Full Name" --username login
 ```
 
 Migrations run automatically on startup. The panel is published on port 3000 of the server and
-reached by IP over the internal (wired) network. Back up the `pgdata` volume.
+reached by IP over the internal (wired) network. Backups follow the company SQL Server routine.
 
 ### Network decisions
 
@@ -65,6 +77,9 @@ reached by IP over the internal (wired) network. Back up the `pgdata` volume.
   systems run over HTTP. Login passwords and session cookies therefore cross the internal network
   unencrypted; mitigations are network-level (wired-only access) plus short idle sessions and the
   audit log. Revisit if internal TLS becomes available (then set `COOKIE_SECURE=true`).
+- **Database connection.** Encrypted (`Encrypt=true`), but `TrustServerCertificate=true` accepts the
+  server's self-signed certificate, for the same reason (no internal CA). SQL login, not Windows/AD
+  authentication, because the app runs in a Linux container.
 - **No inbound access from the internet.** Integrations only make outbound connections: Gmail via
   IMAP/SMTP now; Google Chat later only via Pub/Sub pull (requires a billing account on the Google
   Cloud project). Google Chat HTTP endpoints and Google sign-in are not possible without a public

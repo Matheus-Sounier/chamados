@@ -29,13 +29,13 @@ export interface UnhandledMessage {
 export async function listUnhandled(db: Queryable, includeAutomated = false): Promise<UnhandledMessage[]> {
   const settings = await getSettings(db);
   const { rows } = await db.query<Omit<UnhandledMessage, "guess">>(
-    `select m.id, m.transport, m.address, m.name, m.subject, m.body, m.outcome,
+    `select top 200 m.id, m.transport, m.address, m.name, m.subject, m.body, m.outcome,
        coalesce(m.received_at, m.created_at) as "createdAt"
      from bot_messages m
      where m.direction = 'in' and m.ticket_id is null and m.handled_at is null
-       and ($1 or m.outcome is distinct from 'ignored_automated')
+       and ($1 = 1 or m.outcome is null or m.outcome <> 'ignored_automated')
        and not exists (select 1 from tickets t where t.bot_transport = m.transport and t.bot_thread = m.thread)
-     order by coalesce(m.received_at, m.created_at) desc limit 200`,
+     order by coalesce(m.received_at, m.created_at) desc`,
     [includeAutomated],
   );
   return rows.map((r) => {
@@ -75,7 +75,8 @@ async function loadOpen(tx: Queryable, id: number) {
   }>(
     `select id, transport, thread, external_id as "externalId", address, name,
        coalesce(received_at, created_at) as "createdAt"
-     from bot_messages where id = $1 and direction = 'in' and ticket_id is null and handled_at is null for update`,
+     from bot_messages with (updlock, rowlock)
+     where id = $1 and direction = 'in' and ticket_id is null and handled_at is null`,
     [id],
   );
   if (!rows[0]) throw new HttpError(409, "Esta mensagem já foi tratada. Atualize a tela.");
@@ -112,7 +113,7 @@ export async function createTicketFromMessage(
       { kind: "admin", id: adminId },
       { transport: m.transport, thread: m.thread },
     );
-    await tx.query("update bot_messages set ticket_id = $2, handled_at = now(), handled_by = $3 where id = $1", [
+    await tx.query("update bot_messages set ticket_id = $2, handled_at = sysutcdatetime(), handled_by = $3 where id = $1", [
       messageId,
       ticketId,
       adminId,
@@ -141,6 +142,6 @@ export async function createTicketFromMessage(
 export async function dismissMessage(db: Db, messageId: number, adminId: number): Promise<void> {
   await db.transaction(async (tx) => {
     await loadOpen(tx, messageId);
-    await tx.query("update bot_messages set handled_at = now(), handled_by = $2 where id = $1", [messageId, adminId]);
+    await tx.query("update bot_messages set handled_at = sysutcdatetime(), handled_by = $2 where id = $1", [messageId, adminId]);
   });
 }

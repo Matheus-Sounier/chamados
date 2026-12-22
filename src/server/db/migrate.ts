@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Db } from "./db.js";
+import { splitBatches, type Db } from "./db.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -18,21 +18,29 @@ async function migrationsDir(): Promise<string> {
   throw new Error("migrations/ directory not found");
 }
 
-/** Applies pending SQL migrations in filename order, each in its own transaction. Returns the applied names. */
+/**
+ * Applies pending T-SQL migrations in filename order. Each file runs in one transaction,
+ * batch by batch (split on `GO`), and is recorded in schema_migrations. Returns the applied names.
+ */
 export async function migrate(db: Db): Promise<string[]> {
   await db.exec(
-    "create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())",
+    `if object_id('dbo.schema_migrations') is null
+       create table dbo.schema_migrations (
+         name nvarchar(200) not null primary key,
+         applied_at datetime2(3) not null default sysutcdatetime()
+       )`,
   );
   const dir = await migrationsDir();
   const files = (await readdir(dir)).filter((f) => f.endsWith(".sql")).sort();
-  const done = new Set(
-    (await db.query<{ name: string }>("select name from schema_migrations")).rows.map((r) => r.name),
-  );
+  const done = new Set((await db.query<{ name: string }>("select name from dbo.schema_migrations")).rows.map((r) => r.name));
   const applied: string[] = [];
   for (const file of files) {
     if (done.has(file)) continue;
-    const sql = await readFile(path.join(dir, file), "utf8");
-    await db.exec(`begin;\n${sql}\ninsert into schema_migrations (name) values ('${file.replace(/'/g, "''")}');\ncommit;`);
+    const script = await readFile(path.join(dir, file), "utf8");
+    await db.transaction(async (tx) => {
+      for (const batch of splitBatches(script)) await tx.query(batch);
+      await tx.query("insert into dbo.schema_migrations (name) values ($1)", [file]);
+    });
     applied.push(file);
   }
   return applied;

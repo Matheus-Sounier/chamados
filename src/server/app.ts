@@ -139,7 +139,7 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
         .object({ username: z.string().trim().toLowerCase().max(60), password: z.string().max(200) })
         .parse(req.body);
       const { rows } = await db.query<{ id: number; password_hash: string }>(
-        "select id, password_hash from admins where username = $1 and active",
+        "select id, password_hash from admins where username = $1 and active = 1",
         [body.username],
       );
       const admin = rows[0];
@@ -285,7 +285,7 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
 
   /** Simulator: talk to the real bot engine as an employee; replies are delivered instantly to the page. */
   const simulatorThread = async (thread: string) => {
-    await db.query("update outbox set status = 'sent', sent_at = now() where transport = 'simulator' and thread = $1 and status = 'pending'", [thread]);
+    await db.query("update outbox set status = 'sent', sent_at = sysutcdatetime() where transport = 'simulator' and thread = $1 and status = 'pending'", [thread]);
     const { rows } = await db.query<{ direction: "in" | "out"; body: string; createdAt: Date; ticketId: number | null }>(
       `select 'in' as direction, body, created_at as "createdAt", ticket_id as "ticketId" from bot_messages
          where transport = 'simulator' and thread = $1

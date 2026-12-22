@@ -25,8 +25,8 @@ export const settingsSchema = z
 
 /** Loads and validates all settings from the key/value table. */
 export async function getSettings(db: Queryable): Promise<Settings> {
-  const { rows } = await db.query<{ key: string; value: unknown }>("select key, value from settings");
-  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const { rows } = await db.query<{ name: string; value: string }>("select name, value from settings");
+  const map = new Map(rows.map((r) => [r.name, JSON.parse(r.value) as unknown]));
   return settingsSchema.parse({
     priorityMinutes: map.get("priority_minutes"),
     businessHours: map.get("business_hours"),
@@ -49,7 +49,8 @@ export async function saveSettings(db: Queryable, settings: Settings): Promise<S
     ["units", valid.units],
   ] as const) {
     await db.query(
-      "insert into settings (key, value) values ($1, $2::jsonb) on conflict (key) do update set value = excluded.value",
+      `update settings set value = $2 where name = $1;
+       if @@rowcount = 0 insert into settings (name, value) values ($1, $2);`,
       [key, JSON.stringify(value)],
     );
   }
