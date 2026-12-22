@@ -20,6 +20,9 @@ import {
 import { changePassword, createAdmin, listAdmins, setAdminActive } from "./admin/admins.js";
 import { getSettings, saveSettings } from "./settings.js";
 import { recordAudit } from "./audit.js";
+import { randomUUID } from "node:crypto";
+import { handleInbound } from "./bot/engine.js";
+import { createTicketFromMessage, dismissMessage, listUnhandled } from "./bot/triage.js";
 import * as tickets from "./tickets/service.js";
 import { isPriority, waitingMs } from "../shared/business-hours.js";
 import type { Settings, Ticket } from "../shared/types.js";
@@ -278,6 +281,72 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
     await setAdminActive(db, id, active, req.admin!.id);
     await recordAudit(db, { action: active ? "admin_activated" : "admin_deactivated", adminId: req.admin!.id, ip: req.ip, data: { target: id } });
     return { admins: await listAdmins(db) };
+  });
+
+  /** Simulator: talk to the real bot engine as an employee; replies are delivered instantly to the page. */
+  const simulatorThread = async (thread: string) => {
+    await db.query("update outbox set status = 'sent', sent_at = now() where transport = 'simulator' and thread = $1 and status = 'pending'", [thread]);
+    const { rows } = await db.query<{ direction: "in" | "out"; body: string; createdAt: Date; ticketId: number | null }>(
+      `select 'in' as direction, body, created_at as "createdAt", ticket_id as "ticketId" from bot_messages
+         where transport = 'simulator' and thread = $1
+       union all
+       select 'out', body, created_at, ticket_id from outbox where transport = 'simulator' and thread = $1
+       order by "createdAt"`,
+      [thread],
+    );
+    return { thread, messages: rows.map((r) => ({ ...r, createdAt: new Date(r.createdAt).toISOString() })) };
+  };
+
+  app.post("/api/bot/simulate", { preHandler: requireAdmin }, async (req) => {
+    const body = z
+      .object({
+        name: z.string().trim().min(1, "Informe o nome de quem está escrevendo.").max(120),
+        email: z.string().trim().toLowerCase().email("Informe um e-mail válido."),
+        text: z.string().trim().min(1, "Escreva a mensagem.").max(5000),
+        thread: z.string().uuid().optional(),
+      })
+      .parse(req.body);
+    const thread = body.thread ?? randomUUID();
+    const id = `<${randomUUID()}@simulador>`;
+    const outcome = await handleInbound(
+      db,
+      {
+        transport: "simulator",
+        externalId: id,
+        thread,
+        replyTo: id,
+        fromAddress: body.email,
+        fromName: body.name,
+        subject: body.thread ? null : "Pedido para a TI",
+        text: body.text,
+        receivedAt: new Date(),
+        automated: false,
+      },
+      { allowedDomains: [], maxPerHour: 1000 },
+    );
+    return { outcome, ...(await simulatorThread(thread)) };
+  });
+
+  app.get("/api/bot/simulate/:thread", { preHandler: requireAdmin }, async (req) => {
+    const { thread } = z.object({ thread: z.string().uuid() }).parse(req.params);
+    return simulatorThread(thread);
+  });
+
+  app.get("/api/bot/messages", { preHandler: requireAdmin }, async (req) => {
+    const { automated } = z.object({ automated: z.enum(["0", "1"]).optional() }).parse(req.query);
+    return { messages: await listUnhandled(db, automated === "1") };
+  });
+
+  app.post("/api/bot/messages/:id/ticket", { preHandler: requireAdmin }, async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const ticketId = await createTicketFromMessage(db, id, req.body as never, req.admin!.id);
+    return reply.code(201).send({ ticketId });
+  });
+
+  app.post("/api/bot/messages/:id/dismiss", { preHandler: requireAdmin }, async (req) => {
+    const { id } = idParam.parse(req.params);
+    await dismissMessage(db, id, req.admin!.id);
+    return { ok: true };
   });
 
   app.all("/api/*", async (_req, reply) => reply.code(404).send({ error: "Rota não encontrada." }));

@@ -15,6 +15,8 @@ export const settingsSchema = z
       utcOffsetMinutes: z.number().int().min(-720).max(840),
     }),
     categories: z.array(z.string().trim().min(1).max(60)).max(50),
+    sectors: z.array(z.string().trim().min(1).max(60)).min(1, "Cadastre pelo menos um setor.").max(100),
+    units: z.array(z.string().trim().min(1).max(60)).min(1, "Cadastre pelo menos uma unidade.").max(50),
   })
   .refine((s) => s.businessHours.end > s.businessHours.start, {
     message: "O fim do expediente precisa ser depois do início.",
@@ -29,6 +31,8 @@ export async function getSettings(db: Queryable): Promise<Settings> {
     priorityMinutes: map.get("priority_minutes"),
     businessHours: map.get("business_hours"),
     categories: map.get("categories"),
+    sectors: map.get("sectors"),
+    units: map.get("units"),
   });
 }
 
@@ -41,6 +45,8 @@ export async function saveSettings(db: Queryable, settings: Settings): Promise<S
     ["priority_minutes", valid.priorityMinutes],
     ["business_hours", valid.businessHours],
     ["categories", valid.categories],
+    ["sectors", valid.sectors],
+    ["units", valid.units],
   ] as const) {
     await db.query(
       "insert into settings (key, value) values ($1, $2::jsonb) on conflict (key) do update set value = excluded.value",

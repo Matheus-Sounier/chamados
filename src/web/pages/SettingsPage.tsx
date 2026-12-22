@@ -12,6 +12,8 @@ export function SettingsPage() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [holidays, setHolidays] = useState("");
   const [categories, setCategories] = useState("");
+  const [sectors, setSectors] = useState("");
+  const [units, setUnits] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const toast = useToast();
@@ -21,6 +23,8 @@ export function SettingsPage() {
       setSettings(r.settings);
       setHolidays(r.settings.businessHours.holidays.join("\n"));
       setCategories(r.settings.categories.join("\n"));
+      setSectors(r.settings.sectors.join("\n"));
+      setUnits(r.settings.units.join("\n"));
     }, setError);
   }, []);
 
@@ -38,6 +42,8 @@ export function SettingsPage() {
         ...settings,
         businessHours: { ...bh, holidays: lines(holidays) },
         categories: lines(categories),
+        sectors: lines(sectors),
+        units: lines(units),
       });
       setSettings(r.settings);
       toast("Configurações salvas");
@@ -110,6 +116,19 @@ export function SettingsPage() {
           <label htmlFor="cat">Categorias</label>
           <textarea id="cat" value={categories} onChange={(e) => setCategories(e.target.value)} rows={6} />
           <span className="hint">Uma por linha. Aparecem no cadastro de chamados.</span>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="sec">Setores</label>
+            <textarea id="sec" value={sectors} onChange={(e) => setSectors(e.target.value)} rows={10} />
+            <span className="hint">Um por linha. O bot só aceita setores desta lista.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="uni">Unidades</label>
+            <textarea id="uni" value={units} onChange={(e) => setUnits(e.target.value)} rows={10} />
+            <span className="hint">Uma por linha, por exemplo VAC.</span>
+          </div>
         </div>
 
         <div>

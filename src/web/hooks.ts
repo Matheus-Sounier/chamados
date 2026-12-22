@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 
-export type Route = "fila" | "novo" | "indicadores" | "configuracoes" | "equipe";
-const ROUTES: Route[] = ["fila", "novo", "indicadores", "configuracoes", "equipe"];
+export type Route = "fila" | "mensagens" | "novo" | "simulador" | "indicadores" | "configuracoes" | "equipe";
+const ROUTES: Route[] = ["fila", "mensagens", "novo", "simulador", "indicadores", "configuracoes", "equipe"];
 
 /** Minimal hash router: `#/fila`, `#/fila/42` (opens ticket 42), `#/novo`, ... */
 export function useHashRoute(): { route: Route; param: string | null } {

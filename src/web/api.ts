@@ -44,6 +44,24 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
 
 type Detail = { ticket: TicketView; events: TicketEvent[] };
 
+export interface SimMessage {
+  direction: "in" | "out";
+  body: string;
+  createdAt: string;
+  ticketId: number | null;
+}
+export interface UnhandledMessage {
+  id: number;
+  transport: "gmail" | "simulator";
+  address: string;
+  name: string | null;
+  subject: string | null;
+  body: string;
+  outcome: string | null;
+  createdAt: string;
+  guess: { sector: string | null; unit: string | null; problem: string | null; category: string | null };
+}
+
 export const api = {
   me: () => request<{ admin: Me }>("GET", "/api/auth/me"),
   login: (username: string, password: string) => request<{ admin: Me }>("POST", "/api/auth/login", { username, password }),
@@ -65,6 +83,16 @@ export const api = {
   stats: () => request<Stats>("GET", "/api/stats"),
   settings: () => request<{ settings: Settings }>("GET", "/api/settings"),
   saveSettings: (settings: Settings) => request<{ settings: Settings }>("PUT", "/api/settings", settings),
+
+  simulate: (body: { name: string; email: string; text: string; thread?: string }) =>
+    request<{ outcome: string; thread: string; messages: SimMessage[] }>("POST", "/api/bot/simulate", body),
+  simulatorThread: (thread: string) =>
+    request<{ thread: string; messages: SimMessage[] }>("GET", `/api/bot/simulate/${thread}`),
+  botMessages: (automated = false) =>
+    request<{ messages: UnhandledMessage[] }>("GET", `/api/bot/messages${automated ? "?automated=1" : ""}`),
+  ticketFromMessage: (id: number, body: Record<string, unknown>) =>
+    request<{ ticketId: number }>("POST", `/api/bot/messages/${id}/ticket`, body),
+  dismissMessage: (id: number) => request("POST", `/api/bot/messages/${id}/dismiss`),
 
   admins: () => request<{ admins: AdminRow[] }>("GET", "/api/admins"),
   createAdmin: (body: { name: string; username: string; password: string }) =>

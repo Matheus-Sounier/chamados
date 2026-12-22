@@ -123,7 +123,7 @@ describe("queue, search and stats", () => {
     await act(b.id, "accept");
     await act(b.id, "conclude", { solution: "ok, resolvido" });
     const stats = (await ctx.app.inject({ url: "/api/stats", headers })).json();
-    expect(stats.byStatus).toEqual({ pending: 1, in_progress: 1, concluded: 1, rejected: 0 });
+    expect(stats.byStatus).toEqual({ pending: 1, in_progress: 1, concluded: 1, rejected: 0, cancelled: 0 });
     const mine = stats.byAdmin.find((x: { admin: { id: number } }) => x.admin.id === ctx.admin.id);
     expect(mine).toMatchObject({ accepted: 2, concluded: 1, inProgress: 1 });
   });

@@ -1,15 +1,37 @@
+# Same stack locally and on the server:
+#   docker compose up -d --build                    panel + database
+#   docker compose --profile gmail up -d --build    panel + database + Gmail bot
+x-app-env: &app-env
+  DATABASE_URL: postgres://chamado:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/chamado
+  BOT_GMAIL_USER: ${BOT_GMAIL_USER:-}
+  BOT_GMAIL_APP_PASSWORD: ${BOT_GMAIL_APP_PASSWORD:-}
+  BOT_ALLOWED_DOMAINS: ${BOT_ALLOWED_DOMAINS:-}
+  BOT_FROM_NAME: ${BOT_FROM_NAME:-Chamados TI}
+
 services:
   app:
     build: .
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgres://chamado:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/chamado
+      <<: *app-env
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       TRUST_PROXY: ${TRUST_PROXY:-false}
     ports:
       - "${APP_BIND:-0.0.0.0}:${APP_PORT:-3000}:3000"
     depends_on:
       db:
+        condition: service_healthy
+
+  bot:
+    build: .
+    profiles: [gmail]
+    restart: unless-stopped
+    command: ["node", "dist/server/server/bot/worker.js"]
+    environment: *app-env
+    healthcheck:
+      disable: true
+    depends_on:
+      app:
         condition: service_healthy
 
   db:

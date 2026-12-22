@@ -7,10 +7,14 @@ import { NewTicket } from "./pages/NewTicket";
 import { Dashboard } from "./pages/Dashboard";
 import { SettingsPage } from "./pages/SettingsPage";
 import { Team } from "./pages/Team";
+import { Messages } from "./pages/Messages";
+import { Simulator } from "./pages/Simulator";
 
 const NAV: { route: Route; label: string }[] = [
   { route: "fila", label: "Fila" },
+  { route: "mensagens", label: "Mensagens recebidas" },
   { route: "novo", label: "Novo chamado" },
+  { route: "simulador", label: "Simular bot" },
   { route: "indicadores", label: "Indicadores" },
   { route: "configuracoes", label: "Configurações" },
   { route: "equipe", label: "Equipe de TI" },
@@ -41,9 +45,11 @@ export function App() {
 function Shell({ me, onLogout }: { me: Me; onLogout: () => void }) {
   const { route, param } = useHashRoute();
   const [priorityCount, setPriorityCount] = useState(0);
+  const [messageCount, setMessageCount] = useState(0);
 
   const refreshCount = useCallback(() => {
     api.stats().then((s) => setPriorityCount(s.priority), () => {});
+    api.botMessages().then((r) => setMessageCount(r.messages.length), () => {});
   }, []);
   useEffect(refreshCount, [refreshCount, route]);
   usePolling(refreshCount, 30_000);
@@ -69,6 +75,11 @@ function Shell({ me, onLogout }: { me: Me; onLogout: () => void }) {
                   {priorityCount}
                 </span>
               )}
+              {item.route === "mensagens" && messageCount > 0 && (
+                <span className="count" title="Mensagens esperando a TI">
+                  {messageCount}
+                </span>
+              )}
             </a>
           ))}
         </nav>
@@ -83,6 +94,8 @@ function Shell({ me, onLogout }: { me: Me; onLogout: () => void }) {
       </aside>
       <main className="main">
         {route === "fila" && <Queue openId={param ? Number(param) : null} me={me} onChange={refreshCount} />}
+        {route === "mensagens" && <Messages onChange={refreshCount} />}
+        {route === "simulador" && <Simulator onChange={refreshCount} />}
         {route === "novo" && <NewTicket onCreated={(id) => navigate(`fila/${id}`)} />}
         {route === "indicadores" && <Dashboard />}
         {route === "configuracoes" && <SettingsPage />}

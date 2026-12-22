@@ -1,8 +1,9 @@
 import { z } from "zod";
 import type { Db, Queryable } from "../db/db.js";
 import { HttpError } from "../errors.js";
+import { notifyRequester } from "../bot/notify.js";
 import { CHANNELS, STATUS_LABEL, STATUSES } from "../../shared/types.js";
-import type { AdminRef, Stats, Ticket, TicketEvent, TicketEventType, TicketStatus } from "../../shared/types.js";
+import type { AdminRef, BotTransport, Stats, Ticket, TicketEvent, TicketEventType, TicketStatus } from "../../shared/types.js";
 
 /**
  * Who performs an action. Phase 1 is always an IT admin; the phase 2 intake bot
@@ -44,7 +45,8 @@ const TICKET_SELECT = `
     ${ref("rb")} as "rejectedBy", t.rejected_at as "rejectedAt", t.rejection_reason as "rejectionReason",
     ${ref("co")} as "concludedBy", t.concluded_at as "concludedAt", t.solution,
     t.priority_cleared_at as "priorityClearedAt", ${ref("pc")} as "priorityClearedBy",
-    t.priority_cleared_reason as "priorityClearedReason"
+    t.priority_cleared_reason as "priorityClearedReason", t.cancelled_at as "cancelledAt",
+    t.bot_transport as "botTransport", t.bot_thread as "botThread"
   from tickets t
   left join admins cb on cb.id = t.created_by
   left join admins ab on ab.id = t.accepted_by
@@ -64,12 +66,14 @@ function normalize(row: Record<string, unknown>): Ticket {
     rejectedAt: iso(row.rejectedAt),
     concludedAt: iso(row.concludedAt),
     priorityClearedAt: iso(row.priorityClearedAt),
+    cancelledAt: iso(row.cancelledAt),
   };
 }
 
 const actorId = (actor: Actor) => (actor.kind === "admin" ? actor.id : null);
 
-async function addEvent(
+/** Appends to the audit trail; exported for the bot, which records requester messages. */
+export async function addEvent(
   db: Queryable,
   ticketId: number,
   actor: Actor,
@@ -118,34 +122,53 @@ export async function listTickets(db: Queryable, query: z.input<typeof listQuery
   return rows.map(normalize);
 }
 
-/** Single entry point for ticket creation, shared by the admin form (phase 1) and the bot (phase 2). */
-export async function createTicket(db: Db, input: CreateTicketInput, actor: Actor): Promise<Ticket> {
+/** Conversation a bot-created ticket belongs to. */
+export interface BotOrigin {
+  transport: BotTransport;
+  thread: string;
+}
+
+/**
+ * Inserts a validated ticket and its "created" event inside the caller's transaction.
+ * The bot uses this directly so the ticket and its reply are committed together.
+ */
+export async function insertTicket(
+  tx: Queryable,
+  input: CreateTicketInput,
+  actor: Actor,
+  origin?: BotOrigin,
+): Promise<number> {
   const data = createTicketSchema.parse(input);
   if (data.receivedAt.getTime() > Date.now() + 60_000) {
     throw new HttpError(400, "O horário de chegada da mensagem não pode estar no futuro.");
   }
-  const id = await db.transaction(async (tx) => {
-    const { rows } = await tx.query<{ id: number }>(
-      `insert into tickets (requester_name, requester_contact, sector, unit, subject, description, category,
-         channel, received_at, created_by)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
-      [
-        data.requesterName,
-        data.requesterContact || null,
-        data.sector,
-        data.unit,
-        data.subject,
-        data.description,
-        data.category || null,
-        data.channel,
-        data.receivedAt,
-        actorId(actor),
-      ],
-    );
-    const ticketId = rows[0]!.id;
-    await addEvent(tx, ticketId, actor, "created", { channel: data.channel });
-    return ticketId;
-  });
+  const { rows } = await tx.query<{ id: number }>(
+    `insert into tickets (requester_name, requester_contact, sector, unit, subject, description, category,
+       channel, received_at, created_by, bot_transport, bot_thread)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
+    [
+      data.requesterName,
+      data.requesterContact || null,
+      data.sector,
+      data.unit,
+      data.subject,
+      data.description,
+      data.category || null,
+      data.channel,
+      data.receivedAt,
+      actorId(actor),
+      origin?.transport ?? null,
+      origin?.thread ?? null,
+    ],
+  );
+  const ticketId = rows[0]!.id;
+  await addEvent(tx, ticketId, actor, "created", { channel: data.channel });
+  return ticketId;
+}
+
+/** Single entry point for ticket creation, shared by the admin form (phase 1) and the bot (phase 2). */
+export async function createTicket(db: Db, input: CreateTicketInput, actor: Actor, origin?: BotOrigin): Promise<Ticket> {
+  const id = await db.transaction((tx) => insertTicket(tx, input, actor, origin));
   return getTicket(db, id);
 }
 
@@ -162,6 +185,7 @@ async function transition(
   actor: Actor,
   event: TicketEventType,
   eventData: Record<string, unknown>,
+  after?: (tx: Queryable) => Promise<void>,
 ): Promise<Ticket> {
   await db.transaction(async (tx) => {
     const { rows } = await tx.query(
@@ -174,6 +198,7 @@ async function transition(
       throw new HttpError(409, `Este chamado já está como "${STATUS_LABEL[current.rows[0].status]}". Atualize a tela.`);
     }
     await addEvent(tx, id, actor, event, eventData);
+    await after?.(tx);
   });
   return getTicket(db, id);
 }
@@ -191,6 +216,7 @@ export function acceptTicket(db: Db, id: number, actor: Actor & { kind: "admin" 
     actor,
     "accepted",
     {},
+    (tx) => notifyRequester(tx, id, "accepted"),
   );
 }
 
@@ -206,6 +232,7 @@ export function rejectTicket(db: Db, id: number, reason: string, actor: Actor & 
     actor,
     "rejected",
     { reason: r },
+    (tx) => notifyRequester(tx, id, "rejected"),
   );
 }
 
@@ -221,7 +248,25 @@ export function concludeTicket(db: Db, id: number, solution: string, actor: Acto
     actor,
     "concluded",
     {},
+    (tx) => notifyRequester(tx, id, "concluded"),
   );
+}
+
+/**
+ * Requester-initiated cancel ("interrompa"), only while nobody has accepted the ticket.
+ * Runs inside the caller's transaction; returns the status the ticket was found in.
+ */
+export async function cancelByRequester(tx: Queryable, id: number): Promise<TicketStatus | null> {
+  const { rows } = await tx.query<{ id: number }>(
+    "update tickets set status = 'cancelled', cancelled_at = now(), updated_at = now() where id = $1 and status = 'pending' returning id",
+    [id],
+  );
+  if (rows.length) {
+    await addEvent(tx, id, { kind: "bot" }, "cancelled", {});
+    return "pending";
+  }
+  const current = await tx.query<{ status: TicketStatus }>("select status from tickets where id = $1", [id]);
+  return current.rows[0]?.status ?? null;
 }
 
 /** Reassigns an in-progress ticket to another active admin. */

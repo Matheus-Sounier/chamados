@@ -1,4 +1,6 @@
-export const STATUSES = ["pending", "in_progress", "concluded", "rejected"] as const;
+export const STATUSES = ["pending", "in_progress", "concluded", "rejected", "cancelled"] as const;
+/** States in which the ticket still needs IT work. */
+export const OPEN_STATUSES: readonly TicketStatus[] = ["pending", "in_progress"];
 export type TicketStatus = (typeof STATUSES)[number];
 
 export const CHANNELS = ["gmail", "google_chat"] as const;
@@ -9,6 +11,7 @@ export const STATUS_LABEL: Record<TicketStatus, string> = {
   in_progress: "Em atendimento",
   concluded: "Concluído",
   rejected: "Rejeitado",
+  cancelled: "Cancelado pelo solicitante",
 };
 
 export const CHANNEL_LABEL: Record<Channel, string> = {
@@ -32,7 +35,12 @@ export interface Settings {
   priorityMinutes: number;
   businessHours: BusinessHours;
   categories: string[];
+  /** Official lists the intake bot validates against. */
+  sectors: string[];
+  units: string[];
 }
+
+export type BotTransport = "gmail" | "simulator";
 
 export interface AdminRef {
   id: number;
@@ -65,6 +73,10 @@ export interface Ticket {
   priorityClearedAt: string | null;
   priorityClearedBy: AdminRef | null;
   priorityClearedReason: string | null;
+  cancelledAt: string | null;
+  /** Set when the ticket came through the bot; replies go back through this conversation. */
+  botTransport: BotTransport | null;
+  botThread: string | null;
 }
 
 export type TicketEventType =
@@ -74,7 +86,9 @@ export type TicketEventType =
   | "assigned"
   | "commented"
   | "concluded"
-  | "priority_cleared";
+  | "priority_cleared"
+  | "cancelled"
+  | "requester_message";
 
 export interface TicketEvent {
   id: number;

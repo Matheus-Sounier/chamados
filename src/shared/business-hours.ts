@@ -62,7 +62,7 @@ export function isPriority(
   priorityMinutes: number,
   now: Date,
 ): boolean {
-  if (ticket.status === "concluded" || ticket.status === "rejected") return false;
+  if (ticket.status !== "pending" && ticket.status !== "in_progress") return false;
   if (ticket.priorityClearedAt) return false;
   return waitingMs(ticket, hours, now) >= priorityMinutes * MINUTE;
 }

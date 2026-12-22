@@ -18,6 +18,7 @@
   --st-in_progress: #0f6b63;
   --st-concluded: #4e7a2e;
   --st-rejected: #8b3a55;
+  --st-cancelled: #7d8784;
 
   --font: "Archivo Variable", "Archivo", system-ui, sans-serif;
   --step--1: 0.8125rem;
@@ -720,4 +721,116 @@ table.plain td.n {
   .login-art h1 {
     font-size: 2.5rem;
   }
+}
+
+/* Message triage */
+.triage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 480px);
+  gap: 1.25rem;
+  align-items: start;
+}
+.msg-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.msg-row.is-selected {
+  background: #e6f0ee;
+  box-shadow: inset 4px 0 0 var(--action);
+}
+.triage-form {
+  display: grid;
+  gap: 1rem;
+  position: sticky;
+  top: 1rem;
+}
+.original {
+  white-space: pre-wrap;
+  font: inherit;
+  margin: 0;
+  background: #f6f8f7;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  padding: 0.75rem;
+  max-height: 14rem;
+  overflow: auto;
+}
+
+/* Simulator */
+.sim {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 1.25rem;
+  align-items: start;
+}
+.sim-chat {
+  display: grid;
+  gap: 1rem;
+  padding: 1rem;
+}
+.sim-side {
+  display: grid;
+  gap: 0.9rem;
+}
+.bubbles {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+  max-height: 58vh;
+  overflow-y: auto;
+}
+.bubble {
+  max-width: 78%;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-m);
+  display: grid;
+  gap: 0.25rem;
+}
+.bubble pre {
+  white-space: pre-wrap;
+  font: inherit;
+  margin: 0;
+}
+.bubble .who {
+  font-weight: 650;
+  font-size: var(--step--1);
+}
+.bubble .when {
+  font-size: var(--step--1);
+  color: var(--muted);
+}
+.bubble.is-in {
+  justify-self: end;
+  background: #e6f0ee;
+}
+.bubble.is-out {
+  justify-self: start;
+  background: #f6f8f7;
+  border: 1px solid var(--line);
+}
+.sim-compose {
+  display: grid;
+  gap: 0.6rem;
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+}
+
+@media (max-width: 900px) {
+  .triage,
+  .sim {
+    grid-template-columns: 1fr;
+  }
+  .msg-row {
+    grid-template-columns: 1fr;
+  }
+}
+.triage > *,
+.triage-form > *,
+.sim > * {
+  min-width: 0;
+}
+.triage-form .q-sub {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

@@ -17,6 +17,8 @@ const EVENT_TEXT: Record<string, string> = {
   commented: "comentou",
   concluded: "concluiu o chamado",
   priority_cleared: "removeu a marca de prioridade",
+  cancelled: "interrompeu a solicitação pelo e-mail",
+  requester_message: "respondeu pelo e-mail",
 };
 
 /** Suggested message to send back through the original channel (manual in phase 1). */
@@ -258,7 +260,14 @@ export function TicketDrawer({
                 </form>
               )}
 
-              {reply && (
+              {ticket.botTransport && (ticket.status !== "pending" || events.length > 1) && (
+                <p className="hint" style={{ margin: 0, color: "var(--muted)" }}>
+                  Este chamado veio pelo bot: {ticket.requesterName.split(" ")[0]} recebe os avisos automaticamente pelo{" "}
+                  {CHANNEL_LABEL[ticket.channel]}.
+                </p>
+              )}
+
+              {reply && !ticket.botTransport && (
                 <section className="reply" aria-label="Resposta para o solicitante">
                   <h3>Avise {ticket.requesterName.split(" ")[0]} pelo {CHANNEL_LABEL[ticket.channel]}</h3>
                   <pre>{reply}</pre>
@@ -279,7 +288,10 @@ export function TicketDrawer({
                   {events.map((e) => (
                     <li key={e.id}>
                       <div>
-                        <strong>{e.admin?.name ?? "Bot"}</strong> {EVENT_TEXT[e.type] ?? e.type}
+                        <strong>
+                          {e.admin?.name ?? (e.type === "cancelled" || e.type === "requester_message" ? ticket.requesterName : "Bot")}
+                        </strong>{" "}
+                        {EVENT_TEXT[e.type] ?? e.type}
                         {e.type === "assigned" && ` para ${(e.data.to as { name?: string })?.name ?? "outro admin"}`}
                       </div>
                       <div className="when">{fmtFull(e.createdAt)}</div>
