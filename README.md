@@ -95,3 +95,50 @@ reached by IP over the internal (wired) network. Backups follow the company SQL 
 - `TRUST_PROXY=true` only when a reverse proxy sets `X-Forwarded-For`.
 
 Reference studies: [GLPI](docs/glpi-reference.md), [OTRS and TOPdesk security](docs/security-references.md).
+
+## Project history
+
+What was built so far, in order, and why. Each step is one commit on `main`.
+
+1. **Planning.** Requirements came from a brainstorm: only IT admins use the panel; employees ask
+   for help by Gmail or Google Chat; statuses `pending` → `in_progress` → `concluded` or `rejected`;
+   a priority flag after N business minutes without acceptance; all admins have equal permissions;
+   no personal data beyond what a ticket needs. OTRS, TOPdesk and GLPI are functional and security
+   references only (no code or branding copied). Constraint: nothing that costs money.
+2. **Ticketing core** (`57fe71a`). TypeScript API (Fastify) with one domain layer
+   (`tickets/service.ts`), compare-and-set status changes so two admins cannot accept the same
+   ticket, an audit trail (`ticket_events`), and the priority rule in `src/shared` so server and
+   panel compute it the same way. Priority is derived, never stored, and counts from when the
+   message arrived.
+3. **IT panel** (`05b21d3`). React + Vite: queue with a live waiting "fuse", ticket drawer, new
+   ticket form, indicators, settings (business hours, holidays, categories) and team management.
+   Text shown to users is in Portuguese; code and docs in English.
+4. **Docker, CI and docs** (`b3c0d19`). Multi-stage Dockerfile running as non-root, docker compose,
+   GitHub Actions (typecheck, unit and integration tests, `npm audit`, build), Dependabot.
+5. **Security hardening** (`28dd3a4`, `fd4fb51`). Known OTRS/Znuny/TOPdesk/GLPI vulnerabilities were
+   turned into requirements (`docs/security-references.md`): idle session timeout, sessions revoked
+   on password change and deactivation, `audit_log`, append-only audit tables, proxy trust off by
+   default, login rate limit, log redaction.
+6. **Plain HTTP on the internal network** (`a2a2f42`). The company runs internal systems over HTTP
+   by IP (no internal DNS or certificates). Accepted as a documented risk; see Network decisions.
+7. **Gmail bot and manual triage** (`1e50937`). Google Chat needs Pub/Sub, which requires a Google
+   Cloud billing account, so Gmail (IMAP/SMTP, free) came first and Chat was postponed. No AI: the
+   bot reads a fixed template, creates the ticket without a confirmation step, and accepts
+   "interrompa" to cancel. Replies go through an outbox table so nothing is lost if SMTP is down.
+   Manual intake stays as the fallback: every message the bot could not handle appears in
+   "Mensagens recebidas". A simulator page tests the bot without a mailbox.
+8. **SQL Server** (`def14b9`). The company standardizes on Microsoft SQL Server, so PostgreSQL and
+   PGlite were replaced. Production will use the company server (version unknown, so only SQL Server
+   2016 features are used) with a SQL login; locally SQL Server runs in Docker Engine on Linux
+   (Docker Desktop was avoided because of its licence terms for larger companies).
+
+## Status and next steps
+
+- **Pending verification:** the SQL Server version has passed typecheck, unit tests and the build,
+  but the integration tests have not yet run against a live SQL Server. First step on a machine
+  with Docker: start `localdb` and run `npm test`, then fix whatever fails.
+- **Open with the company:** SQL Server version (`select @@version`), the database and login for
+  production, a Gmail account for the bot (IMAP on, app password, which needs 2-Step Verification),
+  and a Google Cloud billing account if Google Chat is wanted later.
+- **Not decided yet:** mandatory two-factor login (TOTP) for admins; pinning GitHub Actions to
+  commit SHAs.
