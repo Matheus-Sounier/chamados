@@ -51,14 +51,24 @@ CI (GitHub Actions) runs typecheck, unit tests, integration tests on PGlite and 
 ## Deployment (Docker)
 
 ```bash
-cp .env.example .env        # set POSTGRES_PASSWORD; keep COOKIE_SECURE=true behind HTTPS
+cp .env.example .env        # set POSTGRES_PASSWORD
 docker compose up -d --build
 docker compose exec app node dist/server/server/cli/create-admin.js --name "Full Name" --username login
 ```
 
-Migrations run automatically on startup. The app listens on `127.0.0.1:3000` by default; put the
-company's reverse proxy (HTTPS) in front of it and restrict access to the internal network. Back up
-the `pgdata` volume.
+Migrations run automatically on startup. The panel is published on port 3000 of the server and
+reached by IP over the internal (wired) network. Back up the `pgdata` volume.
+
+### Network decisions
+
+- **Plain HTTP by IP (accepted risk).** The company has no internal DNS or certificates, so internal
+  systems run over HTTP. Login passwords and session cookies therefore cross the internal network
+  unencrypted; mitigations are network-level (wired-only access) plus short idle sessions and the
+  audit log. Revisit if internal TLS becomes available (then set `COOKIE_SECURE=true`).
+- **No inbound access from the internet.** Integrations only make outbound connections: Gmail via
+  IMAP/SMTP now; Google Chat later only via Pub/Sub pull (requires a billing account on the Google
+  Cloud project). Google Chat HTTP endpoints and Google sign-in are not possible without a public
+  HTTPS domain.
 
 ## Security notes
 

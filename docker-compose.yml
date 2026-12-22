@@ -4,10 +4,10 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://chamado:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/chamado
-      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
       TRUST_PROXY: ${TRUST_PROXY:-false}
     ports:
-      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:3000"
+      - "${APP_BIND:-0.0.0.0}:${APP_PORT:-3000}:3000"
     depends_on:
       db:
         condition: service_healthy
