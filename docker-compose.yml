@@ -5,6 +5,7 @@ services:
     environment:
       DATABASE_URL: postgres://chamado:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/chamado
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
     ports:
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:3000"
     depends_on:

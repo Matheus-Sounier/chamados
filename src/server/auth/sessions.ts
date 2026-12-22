@@ -10,7 +10,8 @@ export interface SessionAdmin {
   username: string;
 }
 
-const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
+/** SHA-256 of a session token, the only form stored in the database. */
+export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
 
 /** Issues a random session token; only its SHA-256 is stored. Also purges expired sessions. */
 export async function createSession(db: Queryable, adminId: number): Promise<string> {

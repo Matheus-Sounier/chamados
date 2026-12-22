@@ -12,6 +12,7 @@ import {
   createSession,
   deleteSession,
   findSession,
+  hashToken,
   SESSION_COOKIE,
   SESSION_TTL_MS,
   type SessionAdmin,
@@ -34,6 +35,8 @@ export interface AppOptions {
   /** Directory with the built web panel (dist/web). When absent, only the API is served. */
   webDir?: string;
   logger?: boolean;
+  /** Trust X-Forwarded-* only when a reverse proxy sits in front; otherwise clients could spoof their IP. */
+  trustProxy?: boolean;
   /** Max login attempts per minute per IP. */
   loginRateLimit?: number;
 }
@@ -52,7 +55,7 @@ function withComputed(ticket: Ticket, settings: Settings, now: Date) {
 /** Builds the Fastify app: JSON API under /api plus, when built, the static web panel. */
 export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
   const { db } = opts;
-  const app = Fastify({ logger: opts.logger ?? false, trustProxy: true, bodyLimit: 256 * 1024 });
+  const app = Fastify({ logger: opts.logger ?? false, trustProxy: opts.trustProxy ?? false, bodyLimit: 256 * 1024 });
 
   await app.register(helmet, {
     contentSecurityPolicy: {
@@ -159,6 +162,10 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
       throw new HttpError(400, "A senha atual está incorreta.");
     }
     await changePassword(db, req.admin!.id, body.next);
+    await db.query("delete from sessions where admin_id = $1 and token_hash <> $2", [
+      req.admin!.id,
+      hashToken(req.cookies[SESSION_COOKIE]!),
+    ]);
     return { ok: true };
   });
 

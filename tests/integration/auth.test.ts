@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PASSWORD, setupApp } from "../helpers.js";
+import { buildApp } from "../../src/server/app.js";
 
 let ctx: Awaited<ReturnType<typeof setupApp>>;
 beforeEach(async () => {
@@ -8,6 +9,15 @@ beforeEach(async () => {
 afterEach(async () => ctx.close());
 
 describe("auth and sessions", () => {
+  it("rate limits login attempts per client IP and ignores spoofed X-Forwarded-For", async () => {
+    const strict = await buildApp({ db: ctx.db, loginRateLimit: 3 });
+    const attempt = (ip: string) =>
+      strict.inject({ method: "POST", url: "/api/auth/login", headers: { "x-forwarded-for": ip }, payload: { username: "teste", password: "errada" } });
+    for (let i = 0; i < 3; i++) expect((await attempt(`10.0.0.${i}`)).statusCode).toBe(401);
+    expect((await attempt("10.0.0.99")).statusCode).toBe(429);
+    await strict.close();
+  });
+
   it("requires login for the API", async () => {
     const res = await ctx.app.inject({ url: "/api/tickets" });
     expect(res.statusCode).toBe(401);
@@ -78,7 +88,8 @@ describe("auth and sessions", () => {
     expect(res.statusCode).toBe(400);
   });
 
-  it("changes own password after verifying the current one", async () => {
+  it("changes own password after verifying the current one and revokes other sessions", async () => {
+    const elsewhere = await ctx.login();
     const headers = await ctx.login();
     const bad = await ctx.app.inject({ method: "POST", url: "/api/auth/password", headers, payload: { current: "x", next: "nova-senha-segura" } });
     expect(bad.statusCode).toBe(400);
@@ -86,5 +97,7 @@ describe("auth and sessions", () => {
     expect(ok.statusCode).toBe(200);
     const relogin = await ctx.app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "teste", password: "nova-senha-segura" } });
     expect(relogin.statusCode).toBe(200);
+    expect((await ctx.app.inject({ url: "/api/auth/me", headers })).statusCode).toBe(200);
+    expect((await ctx.app.inject({ url: "/api/auth/me", headers: elsewhere })).statusCode).toBe(401);
   });
 });

@@ -11,6 +11,7 @@ const app = await buildApp({
   db,
   logger: true,
   cookieSecure: process.env.COOKIE_SECURE === "true",
+  trustProxy: process.env.TRUST_PROXY === "true",
   webDir: path.resolve(here, "../../web"),
 });
 if (applied.length) app.log.info({ applied }, "migrations applied");
