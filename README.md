@@ -1,0 +1,71 @@
+# Chamado
+
+Internal IT ticketing system. Requests arrive by Gmail or Google Chat; the IT team triages them in a
+web panel available only on the company network.
+
+- **Phase 1 (current):** an IT admin transcribes each incoming message into a ticket, then accepts or
+  rejects it, works it and concludes it. The panel suggests the reply to send back through the
+  original channel.
+- **Phase 2 (pending approval):** a bot ingests Gmail and Google Chat messages, asks for missing data,
+  confirms with the requester and creates the ticket through the same service function the form uses.
+
+Ticket states: `pending` → `in_progress` → `concluded`, or `pending` → `rejected`. A ticket gets a
+**priority flag** when nobody accepts it within N business minutes (default 10) counted from the
+moment the message arrived; admins can clear the flag with a reason.
+
+## Stack
+
+TypeScript everywhere: Fastify API, React panel (Vite, GSAP), PostgreSQL. Local development uses
+PGlite (embedded PostgreSQL), so no database install is needed.
+
+## Development
+
+Requires Node.js 22+ (24 LTS recommended).
+
+```bash
+npm install
+cp .env.example .env
+npm run seed          # demo admin "demo" (password printed once) + sample tickets
+npm run dev           # API on :3000, panel on http://localhost:5173
+```
+
+Create a real admin account:
+
+```bash
+npm run admin:create -- --name "Full Name" --username login
+```
+
+## Tests
+
+```bash
+npm test                    # everything (PGlite in memory)
+npm run test:unit
+npm run test:integration
+npx vitest run tests/unit/business-hours.test.ts -t "skips weekends"   # single test
+TEST_DATABASE_URL=postgres://user:pass@localhost:5432/test npm run test:integration   # real PostgreSQL (schema is dropped!)
+```
+
+CI (GitHub Actions) runs typecheck, unit tests, integration tests on PGlite and on PostgreSQL 17,
+`npm audit`, the production build and the Docker image build on every push and pull request.
+
+## Deployment (Docker)
+
+```bash
+cp .env.example .env        # set POSTGRES_PASSWORD; keep COOKIE_SECURE=true behind HTTPS
+docker compose up -d --build
+docker compose exec app node dist/server/server/cli/create-admin.js --name "Full Name" --username login
+```
+
+Migrations run automatically on startup. The app listens on `127.0.0.1:3000` by default; put the
+company's reverse proxy (HTTPS) in front of it and restrict access to the internal network. Back up
+the `pgdata` volume.
+
+## Security notes
+
+- Sessions: random token in an `httpOnly`, `SameSite=Strict` cookie; only its SHA-256 is stored.
+- Passwords: scrypt; login is rate limited and gives the same error for unknown users.
+- CSRF: SameSite cookie plus JSON-only mutations.
+- Strict Content-Security-Policy; React escapes all ticket text (no raw HTML rendering).
+- Every ticket change is recorded in `ticket_events` with the acting admin.
+
+Reference studies: [GLPI](docs/glpi-reference.md), [OTRS and TOPdesk security](docs/security-references.md).

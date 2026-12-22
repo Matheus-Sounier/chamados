@@ -17,7 +17,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "admin:create": "tsx --env-file-if-exists=.env src/server/cli/create-admin.ts",
-    "seed": "tsx --env-file-if-exists=.env src/server/cli/seed.ts"
+    "seed": "tsx --env-file-if-exists=.env src/server/cli/seed.ts",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.4",
