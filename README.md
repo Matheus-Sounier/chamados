@@ -62,10 +62,11 @@ the `pgdata` volume.
 
 ## Security notes
 
-- Sessions: random token in an `httpOnly`, `SameSite=Strict` cookie; only its SHA-256 is stored.
+- Sessions: random token in an `httpOnly`, `SameSite=Strict` cookie (`__Host-` prefixed over HTTPS); only its SHA-256 is stored; 12 h absolute and 1 h idle timeout; revoked on password change and deactivation.
 - Passwords: scrypt; login is rate limited and gives the same error for unknown users.
-- CSRF: SameSite cookie plus JSON-only mutations.
+- CSRF: SameSite cookie, JSON-only mutations and a `Sec-Fetch-Site` same-origin check.
 - Strict Content-Security-Policy; React escapes all ticket text (no raw HTML rendering).
-- Every ticket change is recorded in `ticket_events` with the acting admin.
+- Every ticket change is recorded in `ticket_events`; logins, admin and settings changes in `audit_log`. Both are append-only (DB trigger). Cookies are redacted from logs.
+- `TRUST_PROXY=true` only when a reverse proxy sets `X-Forwarded-For`.
 
 Reference studies: [GLPI](docs/glpi-reference.md), [OTRS and TOPdesk security](docs/security-references.md).

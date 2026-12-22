@@ -13,12 +13,13 @@ import {
   deleteSession,
   findSession,
   hashToken,
-  SESSION_COOKIE,
+  sessionCookieName,
   SESSION_TTL_MS,
   type SessionAdmin,
 } from "./auth/sessions.js";
 import { changePassword, createAdmin, listAdmins, setAdminActive } from "./admin/admins.js";
 import { getSettings, saveSettings } from "./settings.js";
+import { recordAudit } from "./audit.js";
 import * as tickets from "./tickets/service.js";
 import { isPriority, waitingMs } from "../shared/business-hours.js";
 import type { Settings, Ticket } from "../shared/types.js";
@@ -55,7 +56,14 @@ function withComputed(ticket: Ticket, settings: Settings, now: Date) {
 /** Builds the Fastify app: JSON API under /api plus, when built, the static web panel. */
 export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
   const { db } = opts;
-  const app = Fastify({ logger: opts.logger ?? false, trustProxy: opts.trustProxy ?? false, bodyLimit: 256 * 1024 });
+  const SESSION_COOKIE = sessionCookieName(opts.cookieSecure ?? false);
+  const app = Fastify({
+    logger: opts.logger
+      ? { redact: ["req.headers.cookie", "req.headers.authorization", "res.headers[\"set-cookie\"]"] }
+      : false,
+    trustProxy: opts.trustProxy ?? false,
+    bodyLimit: 256 * 1024,
+  });
 
   await app.register(helmet, {
     contentSecurityPolicy: {
@@ -77,13 +85,18 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
 
   app.decorateRequest("admin", null);
 
-  // CSRF defense in depth on top of SameSite=Strict: cross-site HTML forms cannot send JSON.
+  // CSRF defense in depth on top of SameSite=Strict: mutations must be JSON and, when the
+  // browser reports it, same-origin.
   app.addHook("onRequest", async (req, reply) => {
     if (!req.url.startsWith("/api/")) return;
     if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
       const type = req.headers["content-type"] ?? "";
       if (!type.startsWith("application/json")) {
         return reply.code(415).send({ error: "Envie os dados como JSON." });
+      }
+      const site = req.headers["sec-fetch-site"];
+      if (site && site !== "same-origin" && site !== "none") {
+        return reply.code(403).send({ error: "Requisição de outra origem bloqueada." });
       }
     }
     const token = req.cookies[SESSION_COOKIE];
@@ -128,7 +141,11 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
       );
       const admin = rows[0];
       const ok = await verifyPassword(body.password, admin?.password_hash ?? DUMMY_HASH);
-      if (!admin || !ok) return reply.code(401).send({ error: "Usuário ou senha incorretos." });
+      if (!admin || !ok) {
+        await recordAudit(db, { action: "login_failed", adminId: admin?.id, ip: req.ip, data: { username: body.username } });
+        return reply.code(401).send({ error: "Usuário ou senha incorretos." });
+      }
+      await recordAudit(db, { action: "login_succeeded", adminId: admin.id, ip: req.ip });
       const token = await createSession(db, admin.id);
       reply.setCookie(SESSION_COOKIE, token, {
         httpOnly: true,
@@ -144,6 +161,7 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
   app.post("/api/auth/logout", async (req, reply) => {
     const token = req.cookies[SESSION_COOKIE];
     if (token) await deleteSession(db, token);
+    if (req.admin) await recordAudit(db, { action: "logout", adminId: req.admin.id, ip: req.ip });
     reply.clearCookie(SESSION_COOKIE, { path: "/" });
     return { ok: true };
   });
@@ -166,6 +184,7 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
       req.admin!.id,
       hashToken(req.cookies[SESSION_COOKIE]!),
     ]);
+    await recordAudit(db, { action: "password_changed", adminId: req.admin!.id, ip: req.ip });
     return { ok: true };
   });
 
@@ -234,9 +253,11 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
   });
 
   app.get("/api/settings", { preHandler: requireAdmin }, async () => ({ settings: await getSettings(db) }));
-  app.put("/api/settings", { preHandler: requireAdmin }, async (req) => ({
-    settings: await saveSettings(db, req.body as Settings),
-  }));
+  app.put("/api/settings", { preHandler: requireAdmin }, async (req) => {
+    const settings = await saveSettings(db, req.body as Settings);
+    await recordAudit(db, { action: "settings_changed", adminId: req.admin!.id, ip: req.ip, data: { settings } });
+    return { settings };
+  });
 
   app.get("/api/admins", { preHandler: requireAdmin }, async () => ({ admins: await listAdmins(db) }));
   app.post("/api/admins", { preHandler: requireAdmin }, async (req, reply) => {
@@ -247,12 +268,15 @@ export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
         password: z.string().max(200),
       })
       .parse(req.body);
-    return reply.code(201).send({ admin: await createAdmin(db, body) });
+    const admin = await createAdmin(db, body);
+    await recordAudit(db, { action: "admin_created", adminId: req.admin!.id, ip: req.ip, data: { target: admin.id, username: admin.username } });
+    return reply.code(201).send({ admin });
   });
   app.post("/api/admins/:id/active", { preHandler: requireAdmin }, async (req) => {
     const { id } = idParam.parse(req.params);
     const { active } = z.object({ active: z.boolean() }).parse(req.body);
     await setAdminActive(db, id, active, req.admin!.id);
+    await recordAudit(db, { action: active ? "admin_activated" : "admin_deactivated", adminId: req.admin!.id, ip: req.ip, data: { target: id } });
     return { admins: await listAdmins(db) };
   });
 

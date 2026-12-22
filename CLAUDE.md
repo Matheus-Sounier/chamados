@@ -23,5 +23,5 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - Language split: code, identifiers, DB values, docstrings, logs, commits and docs in English; everything shown to IT staff in the UI (labels, API error messages, seed content) in Brazilian Portuguese.
 - Prefer docstrings on exported functions over inline comments.
-- Security is the top priority of the project: never render ticket text as HTML, keep the CSP strict, keep mutations JSON-only, and record new ticket actions as `ticket_events`.
+- Security is the top priority of the project (requirements and their sources: `docs/security-references.md`): never render ticket text as HTML, keep the CSP strict, keep mutations JSON-only and same-origin, take the actor only from the session, record ticket actions as `ticket_events` and other security-relevant actions via `recordAudit` (`audit_log`). Both tables are append-only through a DB trigger; never write secrets into them.
 - Timezone: business hours use a fixed `utcOffsetMinutes` setting (Manaus, UTC-4, no DST).
