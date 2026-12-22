@@ -1,0 +1,293 @@
+import { z } from "zod";
+import type { Db, Queryable } from "../db/db.js";
+import { HttpError } from "../errors.js";
+import { CHANNELS, STATUS_LABEL, STATUSES } from "../../shared/types.js";
+import type { AdminRef, Stats, Ticket, TicketEvent, TicketEventType, TicketStatus } from "../../shared/types.js";
+
+/**
+ * Who performs an action. Phase 1 is always an IT admin; the phase 2 intake bot
+ * calls the same functions with `{ kind: "bot" }`.
+ */
+export type Actor = { kind: "admin"; id: number } | { kind: "bot" };
+
+const text = (max: number) => z.string().trim().min(1, "Campo obrigatório").max(max);
+
+export const createTicketSchema = z.object({
+  requesterName: text(120),
+  requesterContact: z.string().trim().max(200).optional().nullable(),
+  sector: text(80),
+  unit: text(80),
+  subject: text(160),
+  description: z.string().trim().max(5000).default(""),
+  category: z.string().trim().max(60).optional().nullable(),
+  channel: z.enum(CHANNELS),
+  receivedAt: z.coerce.date(),
+});
+export type CreateTicketInput = z.input<typeof createTicketSchema>;
+
+export const listQuerySchema = z.object({
+  status: z.enum(STATUSES).optional(),
+  q: z.string().trim().max(100).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
+const ref = (prefix: string) =>
+  `case when ${prefix}.id is null then null else json_build_object('id', ${prefix}.id, 'name', ${prefix}.name) end`;
+
+const TICKET_SELECT = `
+  select t.id, t.requester_name as "requesterName", t.requester_contact as "requesterContact",
+    t.sector, t.unit, t.subject, t.description, t.category, t.channel, t.status,
+    t.received_at as "receivedAt", t.created_at as "createdAt",
+    ${ref("cb")} as "createdBy",
+    ${ref("ab")} as "acceptedBy", t.accepted_at as "acceptedAt",
+    ${ref("at")} as "assignedTo",
+    ${ref("rb")} as "rejectedBy", t.rejected_at as "rejectedAt", t.rejection_reason as "rejectionReason",
+    ${ref("co")} as "concludedBy", t.concluded_at as "concludedAt", t.solution,
+    t.priority_cleared_at as "priorityClearedAt", ${ref("pc")} as "priorityClearedBy",
+    t.priority_cleared_reason as "priorityClearedReason"
+  from tickets t
+  left join admins cb on cb.id = t.created_by
+  left join admins ab on ab.id = t.accepted_by
+  left join admins at on at.id = t.assigned_to
+  left join admins rb on rb.id = t.rejected_by
+  left join admins co on co.id = t.concluded_by
+  left join admins pc on pc.id = t.priority_cleared_by`;
+
+function normalize(row: Record<string, unknown>): Ticket {
+  const iso = (v: unknown) => (v == null ? null : new Date(v as string).toISOString());
+  const t = row as unknown as Ticket;
+  return {
+    ...t,
+    receivedAt: iso(row.receivedAt)!,
+    createdAt: iso(row.createdAt)!,
+    acceptedAt: iso(row.acceptedAt),
+    rejectedAt: iso(row.rejectedAt),
+    concludedAt: iso(row.concludedAt),
+    priorityClearedAt: iso(row.priorityClearedAt),
+  };
+}
+
+const actorId = (actor: Actor) => (actor.kind === "admin" ? actor.id : null);
+
+async function addEvent(
+  db: Queryable,
+  ticketId: number,
+  actor: Actor,
+  type: TicketEventType,
+  data: Record<string, unknown> = {},
+) {
+  await db.query("insert into ticket_events (ticket_id, admin_id, type, data) values ($1, $2, $3, $4::jsonb)", [
+    ticketId,
+    actorId(actor),
+    type,
+    JSON.stringify(actor.kind === "bot" ? { ...data, via: "bot" } : data),
+  ]);
+}
+
+/** Loads one ticket with admin references resolved. Throws 404 when missing. */
+export async function getTicket(db: Queryable, id: number): Promise<Ticket> {
+  const { rows } = await db.query(`${TICKET_SELECT} where t.id = $1`, [id]);
+  if (!rows[0]) throw new HttpError(404, `Chamado #${id} não encontrado.`);
+  return normalize(rows[0]);
+}
+
+/** Lists tickets newest-first by arrival, optionally filtered by status and a text/#id search. */
+export async function listTickets(db: Queryable, query: z.input<typeof listQuerySchema>): Promise<Ticket[]> {
+  const q = listQuerySchema.parse(query);
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (q.status) {
+    params.push(q.status);
+    where.push(`t.status = $${params.length}`);
+  }
+  if (q.q) {
+    const asNumber = /^#?(\d+)$/.exec(q.q);
+    params.push(`%${q.q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    const p = `$${params.length}`;
+    const conds = [`t.subject ilike ${p}`, `t.requester_name ilike ${p}`, `t.sector ilike ${p}`, `t.unit ilike ${p}`];
+    if (asNumber) {
+      params.push(Number(asNumber[1]));
+      conds.push(`t.id = $${params.length}`);
+    }
+    where.push(`(${conds.join(" or ")})`);
+  }
+  params.push(q.limit);
+  const sql = `${TICKET_SELECT} ${where.length ? `where ${where.join(" and ")}` : ""}
+    order by t.received_at desc, t.id desc limit $${params.length}`;
+  const { rows } = await db.query(sql, params);
+  return rows.map(normalize);
+}
+
+/** Single entry point for ticket creation, shared by the admin form (phase 1) and the bot (phase 2). */
+export async function createTicket(db: Db, input: CreateTicketInput, actor: Actor): Promise<Ticket> {
+  const data = createTicketSchema.parse(input);
+  if (data.receivedAt.getTime() > Date.now() + 60_000) {
+    throw new HttpError(400, "O horário de chegada da mensagem não pode estar no futuro.");
+  }
+  const id = await db.transaction(async (tx) => {
+    const { rows } = await tx.query<{ id: number }>(
+      `insert into tickets (requester_name, requester_contact, sector, unit, subject, description, category,
+         channel, received_at, created_by)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
+      [
+        data.requesterName,
+        data.requesterContact || null,
+        data.sector,
+        data.unit,
+        data.subject,
+        data.description,
+        data.category || null,
+        data.channel,
+        data.receivedAt,
+        actorId(actor),
+      ],
+    );
+    const ticketId = rows[0]!.id;
+    await addEvent(tx, ticketId, actor, "created", { channel: data.channel });
+    return ticketId;
+  });
+  return getTicket(db, id);
+}
+
+/**
+ * Compare-and-set status update: only applies when the ticket is still in `from`,
+ * so two admins cannot accept the same ticket concurrently.
+ */
+async function transition(
+  db: Db,
+  id: number,
+  from: TicketStatus,
+  set: string,
+  params: unknown[],
+  actor: Actor,
+  event: TicketEventType,
+  eventData: Record<string, unknown>,
+): Promise<Ticket> {
+  await db.transaction(async (tx) => {
+    const { rows } = await tx.query(
+      `update tickets set ${set}, updated_at = now() where id = $1 and status = $${params.length + 2} returning id`,
+      [id, ...params, from],
+    );
+    if (!rows.length) {
+      const current = await tx.query<{ status: TicketStatus }>("select status from tickets where id = $1", [id]);
+      if (!current.rows[0]) throw new HttpError(404, `Chamado #${id} não encontrado.`);
+      throw new HttpError(409, `Este chamado já está como "${STATUS_LABEL[current.rows[0].status]}". Atualize a tela.`);
+    }
+    await addEvent(tx, id, actor, event, eventData);
+  });
+  return getTicket(db, id);
+}
+
+const reasonSchema = z.string().trim().min(3, "Explique o motivo em poucas palavras.").max(1000);
+
+/** pending → in_progress; the accepting admin becomes the assignee. */
+export function acceptTicket(db: Db, id: number, actor: Actor & { kind: "admin" }) {
+  return transition(
+    db,
+    id,
+    "pending",
+    "status = 'in_progress', accepted_by = $2, accepted_at = now(), assigned_to = $2",
+    [actor.id],
+    actor,
+    "accepted",
+    {},
+  );
+}
+
+/** pending → rejected, with a mandatory reason shown to the requester. */
+export function rejectTicket(db: Db, id: number, reason: string, actor: Actor & { kind: "admin" }) {
+  const r = reasonSchema.parse(reason);
+  return transition(
+    db,
+    id,
+    "pending",
+    "status = 'rejected', rejected_by = $2, rejected_at = now(), rejection_reason = $3",
+    [actor.id, r],
+    actor,
+    "rejected",
+    { reason: r },
+  );
+}
+
+/** in_progress → concluded, recording the solution as the ticket's documentation. */
+export function concludeTicket(db: Db, id: number, solution: string, actor: Actor & { kind: "admin" }) {
+  const s = z.string().trim().min(3, "Descreva o que foi feito.").max(10_000).parse(solution);
+  return transition(
+    db,
+    id,
+    "in_progress",
+    "status = 'concluded', concluded_by = $2, concluded_at = now(), solution = $3",
+    [actor.id, s],
+    actor,
+    "concluded",
+    {},
+  );
+}
+
+/** Reassigns an in-progress ticket to another active admin. */
+export async function assignTicket(db: Db, id: number, adminId: number, actor: Actor & { kind: "admin" }) {
+  const target = await db.query<AdminRef>("select id, name from admins where id = $1 and active", [adminId]);
+  if (!target.rows[0]) throw new HttpError(400, "Escolha um admin ativo.");
+  return transition(db, id, "in_progress", "assigned_to = $2", [adminId], actor, "assigned", {
+    to: target.rows[0],
+  });
+}
+
+/** Manually removes the priority flag from an open ticket; a reason is required and audited. */
+export async function clearPriority(db: Db, id: number, reason: string, actor: Actor & { kind: "admin" }) {
+  const r = reasonSchema.parse(reason);
+  await db.transaction(async (tx) => {
+    const { rows } = await tx.query(
+      `update tickets set priority_cleared_at = now(), priority_cleared_by = $2, priority_cleared_reason = $3,
+         updated_at = now()
+       where id = $1 and status in ('pending', 'in_progress') and priority_cleared_at is null returning id`,
+      [id, actor.id, r],
+    );
+    if (!rows.length) throw new HttpError(409, "A marca de prioridade não pode ser removida deste chamado.");
+    await addEvent(tx, id, actor, "priority_cleared", { reason: r });
+  });
+  return getTicket(db, id);
+}
+
+/** Appends a comment to the ticket's audit trail. */
+export async function addComment(db: Db, id: number, body: string, actor: Actor) {
+  const b = z.string().trim().min(1, "Escreva o comentário.").max(5000).parse(body);
+  await getTicket(db, id);
+  await addEvent(db, id, actor, "commented", { body: b });
+}
+
+/** Returns the ticket's audit trail in chronological order. */
+export async function listEvents(db: Queryable, id: number): Promise<TicketEvent[]> {
+  const { rows } = await db.query<TicketEvent>(
+    `select e.id, e.type, ${ref("a")} as admin, e.data, e.created_at as "createdAt"
+     from ticket_events e left join admins a on a.id = e.admin_id
+     where e.ticket_id = $1 order by e.created_at, e.id`,
+    [id],
+  );
+  return rows.map((r) => ({ ...r, createdAt: new Date(r.createdAt).toISOString() }));
+}
+
+/** Ticket counts per status and per admin. The priority count is derived by the caller. */
+export async function getStats(db: Queryable): Promise<Omit<Stats, "priority">> {
+  const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0])) as Record<TicketStatus, number>;
+  const counts = await db.query<{ status: TicketStatus; n: number }>(
+    "select status, count(*)::int as n from tickets group by status",
+  );
+  for (const row of counts.rows) byStatus[row.status] = row.n;
+  const { rows } = await db.query<{ id: number; name: string; accepted: number; concluded: number; inProgress: number }>(
+    `select a.id, a.name,
+       (select count(*)::int from tickets where accepted_by = a.id) as accepted,
+       (select count(*)::int from tickets where concluded_by = a.id) as concluded,
+       (select count(*)::int from tickets where assigned_to = a.id and status = 'in_progress') as "inProgress"
+     from admins a order by accepted desc, a.name`,
+  );
+  return {
+    byStatus,
+    byAdmin: rows.map((r) => ({
+      admin: { id: r.id, name: r.name },
+      accepted: r.accepted,
+      concluded: r.concluded,
+      inProgress: r.inProgress,
+    })),
+  };
+}

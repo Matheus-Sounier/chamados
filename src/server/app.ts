@@ -1,0 +1,260 @@
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import cookie from "@fastify/cookie";
+import helmet from "@fastify/helmet";
+import rateLimit from "@fastify/rate-limit";
+import fastifyStatic from "@fastify/static";
+import { existsSync } from "node:fs";
+import { z, ZodError } from "zod";
+import type { Db } from "./db/db.js";
+import { HttpError } from "./errors.js";
+import { DUMMY_HASH, verifyPassword } from "./auth/password.js";
+import {
+  createSession,
+  deleteSession,
+  findSession,
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  type SessionAdmin,
+} from "./auth/sessions.js";
+import { changePassword, createAdmin, listAdmins, setAdminActive } from "./admin/admins.js";
+import { getSettings, saveSettings } from "./settings.js";
+import * as tickets from "./tickets/service.js";
+import { isPriority, waitingMs } from "../shared/business-hours.js";
+import type { Settings, Ticket } from "../shared/types.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    admin: SessionAdmin | null;
+  }
+}
+
+export interface AppOptions {
+  db: Db;
+  cookieSecure?: boolean;
+  /** Directory with the built web panel (dist/web). When absent, only the API is served. */
+  webDir?: string;
+  logger?: boolean;
+  /** Max login attempts per minute per IP. */
+  loginRateLimit?: number;
+}
+
+const idParam = z.object({ id: z.coerce.number().int().positive() });
+
+/** Adds derived fields: the priority flag and business-time waiting duration. */
+function withComputed(ticket: Ticket, settings: Settings, now: Date) {
+  return {
+    ...ticket,
+    priority: isPriority(ticket, settings.businessHours, settings.priorityMinutes, now),
+    waitingMs: waitingMs(ticket, settings.businessHours, now),
+  };
+}
+
+/** Builds the Fastify app: JSON API under /api plus, when built, the static web panel. */
+export async function buildApp(opts: AppOptions): Promise<FastifyInstance> {
+  const { db } = opts;
+  const app = Fastify({ logger: opts.logger ?? false, trustProxy: true, bodyLimit: 256 * 1024 });
+
+  await app.register(helmet, {
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", "data:"],
+        fontSrc: ["'self'"],
+        connectSrc: ["'self'"],
+        frameAncestors: ["'none'"],
+        formAction: ["'self'"],
+        upgradeInsecureRequests: null,
+      },
+    },
+  });
+  await app.register(cookie);
+  await app.register(rateLimit, { global: false });
+
+  app.decorateRequest("admin", null);
+
+  // CSRF defense in depth on top of SameSite=Strict: cross-site HTML forms cannot send JSON.
+  app.addHook("onRequest", async (req, reply) => {
+    if (!req.url.startsWith("/api/")) return;
+    if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+      const type = req.headers["content-type"] ?? "";
+      if (!type.startsWith("application/json")) {
+        return reply.code(415).send({ error: "Envie os dados como JSON." });
+      }
+    }
+    const token = req.cookies[SESSION_COOKIE];
+    if (token) req.admin = await findSession(db, token);
+  });
+
+  app.setErrorHandler((err, req, reply) => {
+    if (err instanceof HttpError) return reply.code(err.statusCode).send({ error: err.message });
+    if (err instanceof ZodError) {
+      const first = err.issues[0];
+      return reply.code(400).send({
+        error: first ? first.message : "Dados inválidos.",
+        fields: err.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
+      });
+    }
+    const status = (err as { statusCode?: number }).statusCode;
+    if (status && status < 500) return reply.code(status).send({ error: (err as Error).message });
+    req.log.error(err);
+    return reply.code(500).send({ error: "Erro interno. Tente de novo; se continuar, veja os logs do servidor." });
+  });
+
+  const requireAdmin = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!req.admin) return reply.code(401).send({ error: "Faça login para continuar." });
+  };
+  const actor = (req: FastifyRequest) => ({ kind: "admin" as const, id: req.admin!.id });
+
+  app.get("/api/health", async () => {
+    await db.query("select 1");
+    return { ok: true };
+  });
+
+  app.post(
+    "/api/auth/login",
+    { config: { rateLimit: { max: opts.loginRateLimit ?? 10, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      const body = z
+        .object({ username: z.string().trim().toLowerCase().max(60), password: z.string().max(200) })
+        .parse(req.body);
+      const { rows } = await db.query<{ id: number; password_hash: string }>(
+        "select id, password_hash from admins where username = $1 and active",
+        [body.username],
+      );
+      const admin = rows[0];
+      const ok = await verifyPassword(body.password, admin?.password_hash ?? DUMMY_HASH);
+      if (!admin || !ok) return reply.code(401).send({ error: "Usuário ou senha incorretos." });
+      const token = await createSession(db, admin.id);
+      reply.setCookie(SESSION_COOKIE, token, {
+        httpOnly: true,
+        sameSite: "strict",
+        secure: opts.cookieSecure ?? false,
+        path: "/",
+        maxAge: SESSION_TTL_MS / 1000,
+      });
+      return { admin: await findSession(db, token) };
+    },
+  );
+
+  app.post("/api/auth/logout", async (req, reply) => {
+    const token = req.cookies[SESSION_COOKIE];
+    if (token) await deleteSession(db, token);
+    reply.clearCookie(SESSION_COOKIE, { path: "/" });
+    return { ok: true };
+  });
+
+  app.get("/api/auth/me", async (req, reply) => {
+    if (!req.admin) return reply.code(401).send({ error: "Sem sessão." });
+    return { admin: req.admin };
+  });
+
+  app.post("/api/auth/password", { preHandler: requireAdmin }, async (req) => {
+    const body = z.object({ current: z.string(), next: z.string() }).parse(req.body);
+    const { rows } = await db.query<{ password_hash: string }>("select password_hash from admins where id = $1", [
+      req.admin!.id,
+    ]);
+    if (!rows[0] || !(await verifyPassword(body.current, rows[0].password_hash))) {
+      throw new HttpError(400, "A senha atual está incorreta.");
+    }
+    await changePassword(db, req.admin!.id, body.next);
+    return { ok: true };
+  });
+
+  app.get("/api/tickets", { preHandler: requireAdmin }, async (req) => {
+    const query = req.query as Record<string, string>;
+    const priorityOnly = query.priority === "1";
+    const [list, settings] = await Promise.all([
+      tickets.listTickets(db, { ...query, limit: priorityOnly ? 200 : query.limit }),
+      getSettings(db),
+    ]);
+    const now = new Date();
+    let items = list.map((t) => withComputed(t, settings, now));
+    if (priorityOnly) items = items.filter((t) => t.priority);
+    return { items, settings, serverTime: now.toISOString() };
+  });
+
+  app.post("/api/tickets", { preHandler: requireAdmin }, async (req, reply) => {
+    const ticket = await tickets.createTicket(db, req.body as tickets.CreateTicketInput, actor(req));
+    return reply.code(201).send({ ticket: withComputed(ticket, await getSettings(db), new Date()) });
+  });
+
+  app.get("/api/tickets/:id", { preHandler: requireAdmin }, async (req) => {
+    const { id } = idParam.parse(req.params);
+    const [ticket, events, settings] = await Promise.all([
+      tickets.getTicket(db, id),
+      tickets.listEvents(db, id),
+      getSettings(db),
+    ]);
+    return { ticket: withComputed(ticket, settings, new Date()), events };
+  });
+
+  const action = (
+    path: string,
+    run: (id: number, body: Record<string, unknown>, req: FastifyRequest) => Promise<unknown>,
+  ) =>
+    app.post(`/api/tickets/:id/${path}`, { preHandler: requireAdmin }, async (req) => {
+      const { id } = idParam.parse(req.params);
+      await run(id, (req.body ?? {}) as Record<string, unknown>, req);
+      const [ticket, events, settings] = await Promise.all([
+        tickets.getTicket(db, id),
+        tickets.listEvents(db, id),
+        getSettings(db),
+      ]);
+      return { ticket: withComputed(ticket, settings, new Date()), events };
+    });
+
+  action("accept", (id, _b, req) => tickets.acceptTicket(db, id, actor(req)));
+  action("reject", (id, b, req) => tickets.rejectTicket(db, id, String(b.reason ?? ""), actor(req)));
+  action("conclude", (id, b, req) => tickets.concludeTicket(db, id, String(b.solution ?? ""), actor(req)));
+  action("assign", (id, b, req) => tickets.assignTicket(db, id, Number(b.adminId), actor(req)));
+  action("clear-priority", (id, b, req) => tickets.clearPriority(db, id, String(b.reason ?? ""), actor(req)));
+  action("comments", (id, b, req) => tickets.addComment(db, id, String(b.body ?? ""), actor(req)));
+
+  app.get("/api/stats", { preHandler: requireAdmin }, async () => {
+    const [base, open, settings] = await Promise.all([
+      tickets.getStats(db),
+      Promise.all([
+        tickets.listTickets(db, { status: "pending", limit: 200 }),
+        tickets.listTickets(db, { status: "in_progress", limit: 200 }),
+      ]),
+      getSettings(db),
+    ]);
+    const now = new Date();
+    const priority = open.flat().filter((t) => isPriority(t, settings.businessHours, settings.priorityMinutes, now)).length;
+    return { ...base, priority };
+  });
+
+  app.get("/api/settings", { preHandler: requireAdmin }, async () => ({ settings: await getSettings(db) }));
+  app.put("/api/settings", { preHandler: requireAdmin }, async (req) => ({
+    settings: await saveSettings(db, req.body as Settings),
+  }));
+
+  app.get("/api/admins", { preHandler: requireAdmin }, async () => ({ admins: await listAdmins(db) }));
+  app.post("/api/admins", { preHandler: requireAdmin }, async (req, reply) => {
+    const body = z
+      .object({
+        name: z.string().trim().min(1, "Informe o nome.").max(120),
+        username: z.string().trim().regex(/^[a-zA-Z0-9._-]{3,40}$/, "Use de 3 a 40 letras, números, ponto, hífen ou _"),
+        password: z.string().max(200),
+      })
+      .parse(req.body);
+    return reply.code(201).send({ admin: await createAdmin(db, body) });
+  });
+  app.post("/api/admins/:id/active", { preHandler: requireAdmin }, async (req) => {
+    const { id } = idParam.parse(req.params);
+    const { active } = z.object({ active: z.boolean() }).parse(req.body);
+    await setAdminActive(db, id, active, req.admin!.id);
+    return { admins: await listAdmins(db) };
+  });
+
+  app.all("/api/*", async (_req, reply) => reply.code(404).send({ error: "Rota não encontrada." }));
+
+  if (opts.webDir && existsSync(opts.webDir)) {
+    await app.register(fastifyStatic, { root: opts.webDir, wildcard: false });
+    app.setNotFoundHandler((_req, reply) => reply.sendFile("index.html"));
+  }
+
+  return app;
+}
